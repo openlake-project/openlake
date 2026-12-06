@@ -10,6 +10,8 @@ they can run in the repository's standard Python environment as well.
 
 from __future__ import annotations
 
+import dataclasses
+import enum
 import importlib.util
 import logging
 import math
@@ -23,6 +25,7 @@ import types
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import NamedTuple
 from unittest.mock import Mock, patch
 
 
@@ -489,21 +492,299 @@ class OpenLakeRankNamespaceTests(unittest.TestCase):
             sync_slot_bytes(1 << 32)
 
     @staticmethod
-    def _model_key(model_config, extra=None):
+    def _model_key(model_config, extra=None, cache_config=None, kv_cache_groups=None):
         interface = sys.modules["vllm.v1.kv_cache_interface"]
-        spec = interface.FullAttentionSpec()
-        spec.block_size = 16
-        kv_cache_config = SimpleNamespace(
-            kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
-        )
+        if kv_cache_groups is None:
+            spec = interface.FullAttentionSpec()
+            spec.block_size = 16
+            kv_cache_groups = [SimpleNamespace(kv_cache_spec=spec)]
+        kv_cache_config = SimpleNamespace(kv_cache_groups=kv_cache_groups)
 
         config = SimpleNamespace(
             model_config=model_config,
             kv_transfer_config=SimpleNamespace(kv_connector_extra_config=extra or {}),
             speculative_config=None,
         )
+        if cache_config is not None:
+            config.cache_config = cache_config
         group = ADAPTER._group_key_spaces(config, kv_cache_config)[1][0]
         return group.key_for(b"x" * 32, (0, 0, 0, 0))
+
+    @staticmethod
+    def _torch_dtype(name):
+        # str(torch.bfloat16) == "torch.bfloat16"
+        return type("dtype", (), {"__str__": lambda self: f"torch.{name}"})()
+
+    def _encoding_key(self, dtype="bfloat16", quantization=None,
+                      quantization_config=None, **cache):
+        model = SimpleNamespace(
+            model="org/model", revision="commit-a", dtype=self._torch_dtype(dtype),
+            quantization=quantization, quantization_config=quantization_config,
+        )
+        cache.setdefault("cache_dtype", "auto")
+        return self._model_key(model, cache_config=SimpleNamespace(**cache))
+
+    def test_kv_cache_dtype_isolates_same_size_encodings(self):
+        key = self._encoding_key
+        # vLLM stores fp8, fp8_e4m3 and fp8_e5m2 all as uint8.
+        self.assertNotEqual(key(cache_dtype="fp8_e4m3"), key(cache_dtype="fp8_e5m2"))
+        self.assertEqual(key(cache_dtype="fp8"), key(cache_dtype="fp8_e4m3"))
+        self.assertNotEqual(key(cache_dtype="float16"), key(cache_dtype="bfloat16"))
+        # "auto" stores the model dtype, so it shares keys with that explicit dtype.
+        self.assertEqual(key(cache_dtype="auto"), key(cache_dtype="bfloat16"))
+        self.assertEqual(len(key(cache_dtype="fp8_e5m2")), 54)
+
+    def test_model_dtype_and_weight_quantization_isolate_keys(self):
+        key = self._encoding_key
+        # --dtype auto picks float16 or bfloat16 per GPU for bf16 checkpoints.
+        self.assertNotEqual(key(dtype="float16"), key(dtype="bfloat16"))
+        self.assertNotEqual(
+            key(dtype="float16", cache_dtype="fp8"),
+            key(dtype="bfloat16", cache_dtype="fp8"),
+        )
+        # Online quantization changes K/V values but not the KV dtype.
+        self.assertNotEqual(key(quantization=None), key(quantization="fp8"))
+        self.assertNotEqual(
+            key(quantization="online",
+                quantization_config=SimpleNamespace(linear="fp8_per_tensor_static")),
+            key(quantization="online",
+                quantization_config=SimpleNamespace(linear="fp8_per_block_static")),
+        )
+
+    def test_quantization_config_key_is_canonical(self):
+        # Same shape as vLLM v0.26.0 QuantizationConfigArgs (pydantic dataclass)
+        # holding QuantSpec, QuantKey/ScaleDesc (frozen dataclasses) and
+        # GroupShape (NamedTuple), quant_utils.py and config/quantization.py.
+        class GroupShape(NamedTuple):
+            row: int
+            col: int
+
+        @dataclasses.dataclass(frozen=True)
+        class ScaleDesc:
+            dtype: object
+            static: bool
+            group_shape: GroupShape
+
+        @dataclasses.dataclass(frozen=True)
+        class QuantKey:
+            dtype: object
+            scale: ScaleDesc
+            scale2: ScaleDesc | None = None
+            symmetric: bool = True
+
+        @dataclasses.dataclass
+        class QuantSpec:
+            weight: QuantKey | None = None
+            activation: QuantKey | None = None
+
+        @dataclasses.dataclass
+        class QuantizationConfigArgs:
+            linear: QuantSpec | None = None
+            moe: QuantSpec | None = None
+            ignore: list = dataclasses.field(default_factory=list)
+
+        def args(scale_dtype="float32", ignore=()):
+            scale = ScaleDesc(self._torch_dtype(scale_dtype), True, GroupShape(-1, -1))
+            fp8 = QuantKey(self._torch_dtype("float8_e4m3fn"), scale)
+            return QuantizationConfigArgs(
+                linear=QuantSpec(fp8, fp8), ignore=list(ignore))
+
+        key = lambda config: self._encoding_key(  # noqa: E731
+            quantization="online", quantization_config=config)
+        # Equal configs built separately. The stand-in dtype's repr holds a memory
+        # address, so a repr() of the config would differ here.
+        self.assertEqual(key(args()), key(args()))
+        self.assertNotEqual(key(args()), key(args(scale_dtype="bfloat16")))
+        self.assertNotEqual(key(args()), key(args(ignore=["lm_head"])))
+        self.assertEqual(key({"linear": "fp8", "moe": None}),
+                         key({"moe": None, "linear": "fp8"}))
+        with self.assertRaisesRegex(ValueError, r"quantization_config\.linear\b"):
+            key({"linear": object()})
+        # Set order depends on PYTHONHASHSEED; the key must not.
+        self.assertEqual(ADAPTER._stable_config_value({"ignore": set("hgfedcba")}),
+                         {"ignore": list("abcdefgh")})
+        with self.assertRaisesRegex(ValueError, "collide"):
+            ADAPTER._stable_config_value({1: "a", "1": "b"})
+
+    def test_skip_layers_and_mamba_cache_dtypes_isolate_keys(self):
+        key = self._encoding_key
+        # Skipped layers keep the model dtype; the slot size does not show which.
+        self.assertNotEqual(
+            key(cache_dtype="fp8", kv_cache_dtype_skip_layers=["1"]),
+            key(cache_dtype="fp8", kv_cache_dtype_skip_layers=["2"]),
+        )
+        self.assertEqual(
+            key(cache_dtype="fp8", kv_cache_dtype_skip_layers=["2", "1"]),
+            key(cache_dtype="fp8", kv_cache_dtype_skip_layers=["1", "2"]),
+        )
+        self.assertNotEqual(
+            key(mamba_cache_dtype="float16"), key(mamba_cache_dtype="bfloat16")
+        )
+        self.assertNotEqual(
+            key(mamba_ssm_cache_dtype="float16"), key(mamba_ssm_cache_dtype="float32")
+        )
+
+    def test_tag_does_not_depend_on_per_stage_spec_dtype(self):
+        # With pipeline parallelism each stage holds only its own layers, and the
+        # scheduler holds the first layer of stage 0 (vLLM
+        # generate_scheduler_kv_cache_config). Skipped layers differ in dtype;
+        # the tag must not read it.
+        interface = sys.modules["vllm.v1.kv_cache_interface"]
+
+        def spec(cls, dtype):
+            value = cls()
+            value.block_size = 16
+            value.dtype = dtype
+            return value
+
+        def uniform(*layer_dtypes):
+            value = interface.UniformTypeKVCacheSpecs({
+                f"layers.{i}.attn": spec(interface.FullAttentionSpec, dtype)
+                for i, dtype in enumerate(layer_dtypes)
+            })
+            value.block_size = 16
+            return SimpleNamespace(kv_cache_spec=value)
+
+        mamba = interface.MambaSpec()
+        mamba.block_size = 16
+        mamba.dtypes = ("torch.float32",)
+        model = SimpleNamespace(model="org/model", revision="commit-a", dtype="bf16")
+        cache = SimpleNamespace(cache_dtype="fp8", kv_cache_dtype_skip_layers=["0"])
+        scheduler = self._model_key(model, cache_config=cache, kv_cache_groups=[
+            SimpleNamespace(kv_cache_spec=spec(interface.FullAttentionSpec, "bf16")),
+            SimpleNamespace(kv_cache_spec=mamba),
+        ])
+        for stage in (uniform("bf16", "uint8"), uniform("uint8", "uint8")):
+            self.assertEqual(scheduler, self._model_key(
+                model, cache_config=cache,
+                kv_cache_groups=[stage, SimpleNamespace(kv_cache_spec=mamba)],
+            ))
+
+    def test_workers_use_the_scheduler_tag(self):
+        # Workers can change cache_config while loading the model (llm-compressor
+        # kv_cache_scheme: "auto" -> "fp8"; sparse MLA and DeepSeek V4:
+        # fp8* -> "fp8_ds_mla"), which a scheduler in its own process sees only
+        # through the KV cache specs; the worker must use the scheduler's tag
+        # either way.
+        scheduler_tag = self._encoding_key(cache_dtype="fp8_e5m2")[32:44]
+        worker_tag = self._encoding_key(cache_dtype="fp8_ds_mla")[32:44]
+        self.assertNotEqual(scheduler_tag, worker_tag)
+
+        scheduler = ADAPTER.OpenLakeScheduler.__new__(ADAPTER.OpenLakeScheduler)
+        scheduler.kv_role = "kv_both"
+        scheduler._loads = {}
+        scheduler._request_trackers = {}
+        scheduler._unfinished_requests = {}
+        scheduler._unfinished_request_ids = set()
+        scheduler._model_tag = scheduler_tag
+        meta = scheduler.build_connector_meta(SimpleNamespace(
+            finished_req_ids=set(), preempted_req_ids=set(), scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=[], new_block_ids=[], resumed_req_ids=set()
+            ),
+            num_scheduled_tokens={},
+        ))
+        self.assertEqual(meta.model_tag, scheduler_tag)
+
+        spec = SimpleNamespace(block_size=16)
+        worker = ADAPTER.OpenLakeWorker.__new__(ADAPTER.OpenLakeWorker)
+        worker.group_keys = [ADAPTER.GroupKeys(i, spec, 16, worker_tag) for i in (0, 1)]
+        worker.recv_request_queue = queue.Queue()
+        worker.kv_send_thread = None
+        worker.kv_recv_threads = []
+        worker.load_async = True
+        worker._warned_untagged_meta = False
+        no_tag = ADAPTER.OpenLakeConnectorMetadata(set(), set())
+        old_meta = SimpleNamespace(requests=[])  # e.g. from an older connector
+        with patch.object(ADAPTER.logger, "warning") as warning:
+            worker._get_finished_open(set(), no_tag)
+            worker._get_finished_open(set(), old_meta)
+        warning.assert_called_once()
+        self.assertEqual(worker.group_keys[0].key_for(b"x", (0, 0, 0, 0))[32:44],
+                         worker_tag)
+        worker._get_finished_open(set(), meta)
+        for group in worker.group_keys:
+            self.assertEqual(group.key_for(b"x", (0, 0, 0, 0))[32:44], scheduler_tag)
+
+    def test_uni_and_multiproc_schedulers_agree_after_worker_rewrite(self):
+        # A scheduler sharing the worker's process (vLLM "uni" executor) sees the
+        # worker's load-time cache_dtype rewrite; one in its own process sees only
+        # the configured value. Both get the workers' KV cache specs.
+        interface = sys.modules["vllm.v1.kv_cache_interface"]
+        model = SimpleNamespace(model="org/model", revision="commit-a",
+                                dtype=self._torch_dtype("bfloat16"))
+
+        class KVQuantMode(enum.IntEnum):  # vllm/v1/kv_cache_interface.py
+            NONE = 0
+            FP8_PER_TENSOR = 1
+
+        def key(cache_dtype, spec_type="FullAttentionSpec", **attrs):
+            spec = getattr(interface, spec_type)()
+            spec.block_size = 16
+            for name, value in attrs.items():
+                setattr(spec, name, value)
+            stage = interface.UniformTypeKVCacheSpecs({"layers.0": spec})
+            stage.block_size = 16
+            return self._model_key(
+                model, cache_config=SimpleNamespace(cache_dtype=cache_dtype),
+                kv_cache_groups=[SimpleNamespace(kv_cache_spec=stage)])
+
+        # Sparse MLA and DeepSeek V4 store fp8_ds_mla for these configured values.
+        ds_mla = {"spec_type": "MLAAttentionSpec", "cache_dtype_str": "fp8_ds_mla"}
+        uni = key("fp8_ds_mla", **ds_mla)
+        for configured in ("fp8", "fp8_e4m3", "fp8_e5m2", "auto"):
+            self.assertEqual(uni, key(configured, **ds_mla))
+        # Plain fp8 rows stay apart from fp8_ds_mla and from each other.
+        mla = "MLAAttentionSpec"
+        self.assertNotEqual(uni, key("fp8", mla, cache_dtype_str="fp8"))
+        self.assertNotEqual(key("fp8_e4m3", mla, cache_dtype_str="fp8_e4m3"),
+                            key("fp8_e5m2", mla, cache_dtype_str="fp8_e5m2"))
+        # llm-compressor kv_cache_scheme: the worker turns auto into fp8.
+        fp8_mode = KVQuantMode.FP8_PER_TENSOR
+        self.assertEqual(key("fp8", kv_quant_mode=fp8_mode),
+                         key("auto", kv_quant_mode=fp8_mode))
+        self.assertNotEqual(key("auto", kv_quant_mode=KVQuantMode.NONE),
+                            key("auto", kv_quant_mode=fp8_mode))
+        self.assertEqual(key("auto", kv_quant_mode=KVQuantMode.NONE), key("auto"))
+        # An explicit fp8 variant is never rewritten by its spec's quant mode.
+        self.assertNotEqual(key("fp8_e5m2", kv_quant_mode=fp8_mode),
+                            key("fp8", kv_quant_mode=fp8_mode))
+
+    def test_scheduler_sends_its_tag_to_workers(self):
+        interface = sys.modules["vllm.v1.kv_cache_interface"]
+        client_module = _module("openlake_client")
+        client_module.Client = lambda **_kwargs: SimpleNamespace(
+            attach=lambda *_args: None)
+        spec = interface.FullAttentionSpec()
+        spec.block_size = 16
+        kv_cache_config = SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)])
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                model="org/model", revision="commit-a",
+                dtype=self._torch_dtype("bfloat16"),
+                get_total_num_kv_heads=lambda: 8,
+            ),
+            cache_config=SimpleNamespace(cache_dtype="fp8_e5m2"),
+            parallel_config=_parallel(pipeline_parallel_size=1),
+            kv_transfer_config=SimpleNamespace(
+                kv_role="kv_both",
+                kv_connector_extra_config={"openlake_nodes": ["node"]},
+            ),
+            speculative_config=None,
+        )
+        with patch.dict(os.environ, PYTHONHASHSEED="0"), \
+                patch.object(ADAPTER, "Coordinator", lambda *_a: SimpleNamespace()):
+            scheduler = ADAPTER.OpenLakeScheduler(config, kv_cache_config)
+        meta = scheduler.build_connector_meta(SimpleNamespace(
+            finished_req_ids=set(), preempted_req_ids=set(), scheduled_new_reqs=[],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=[], new_block_ids=[], resumed_req_ids=set()
+            ),
+            num_scheduled_tokens={},
+        ))
+        self.assertEqual(meta.model_tag,
+                         self._encoding_key(cache_dtype="fp8_e5m2")[32:44])
 
     def test_model_revision_isolates_keys_without_changing_key_layout(self):
         model = SimpleNamespace(model="org/model", revision="revision-a")
@@ -546,6 +827,13 @@ class OpenLakeRankNamespaceTests(unittest.TestCase):
         model = SimpleNamespace(model="org/model")
         old_tag = __import__("hashlib").blake2b(b"org/model", digest_size=12).digest()
         self.assertNotEqual(self._model_key(model)[32:44], old_tag)
+        v2_source = b'["openlake-kv-v2","org/model","","","",""]'
+        v2_tag = __import__("hashlib").blake2b(v2_source, digest_size=12).digest()
+        self.assertNotEqual(self._model_key(model)[32:44], v2_tag)
+        v3_source = (b'["openlake-kv-v3","org/model","commit-a","","","",'
+                     b'"bfloat16","bfloat16",[],"","","",""]')
+        v3_tag = __import__("hashlib").blake2b(v3_source, digest_size=12).digest()
+        self.assertEqual(self._encoding_key()[32:44], v3_tag)
         self.assertNotEqual(
             self._model_key(SimpleNamespace(model="b\0c"), {"cache_prefix": "a"}),
             self._model_key(SimpleNamespace(model="c"), {"cache_prefix": "a\0b"}),
@@ -851,6 +1139,7 @@ class OpenLakeSavePreemptionTests(unittest.TestCase):
         self.worker._client = SimpleNamespace(close=Mock())
         self.worker.kv_send_thread = self.sender
         self.worker.kv_recv_threads = []
+        self.worker.group_keys = []
         self.worker.load_async = True
         self.worker.finished_store_req = set()
 

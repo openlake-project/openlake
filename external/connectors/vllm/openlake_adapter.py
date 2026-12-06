@@ -126,6 +126,14 @@ class GroupKeys:
         self._hash_bs = hash_bs
         self._model_tag = model_tag
 
+    @property
+    def model_tag(self) -> bytes:
+        return self._model_tag
+
+    @model_tag.setter
+    def model_tag(self, model_tag: bytes) -> None:
+        self._model_tag = model_tag
+
     def chunks(self, block_hashes):
         return chunk_view(block_hashes, self._hash_bs, self.block_size)
 
@@ -451,10 +459,13 @@ class ReqMeta:
 
 
 class OpenLakeConnectorMetadata(KVConnectorMetadata):
-    def __init__(self, unfinished_request_ids: set[str], preempted_req_ids: set[str]):
+    def __init__(self, unfinished_request_ids: set[str], preempted_req_ids: set[str],
+                 model_tag: bytes | None = None):
         self.requests: list[ReqMeta] = []
         self.unfinished_request_ids = unfinished_request_ids
         self.preempted_req_ids = preempted_req_ids
+        # Computed once by the scheduler so every worker and PP stage agrees.
+        self.model_tag = model_tag
 
     def add_request(self, req_meta: ReqMeta) -> None:
         self.requests.append(req_meta)
@@ -476,6 +487,38 @@ class _ExistsPool:
         if all((g, h) in self._exists for g in kv_cache_group_ids):
             return [self._hit] * len(kv_cache_group_ids)
         return None
+
+
+def _stable_config_value(value, path="quantization_config"):
+    """Return a JSON form of a config value that is the same in every process."""
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {f.name: _stable_config_value(getattr(value, f.name), f"{path}.{f.name}")
+                for f in dataclasses.fields(value)}
+    if isinstance(value, dict):
+        result = {str(k): _stable_config_value(v, f"{path}.{k}")
+                  for k, v in value.items()}
+        if len(result) != len(value):
+            raise ValueError(
+                f"openlake: cannot build a stable cache key from {path} "
+                "(dict keys collide as strings)"
+            )
+        return result
+    if isinstance(value, (list, tuple)):
+        return [_stable_config_value(v, f"{path}[{i}]") for i, v in enumerate(value)]
+    if isinstance(value, (set, frozenset)):
+        items = [_stable_config_value(v, f"{path}{{}}") for v in value]
+        return sorted(items, key=lambda v: json.dumps(v, sort_keys=True))
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    text = str(value)
+    # A default object repr holds a memory address, which differs per process.
+    # Refuse it rather than build a key that changes on every restart.
+    if " at 0x" in text:
+        raise ValueError(
+            f"openlake: cannot build a stable cache key from {path} "
+            f"({type(value).__name__})"
+        )
+    return text
 
 
 def _group_key_spaces(vllm_config, kv_cache_config):
@@ -511,11 +554,44 @@ def _group_key_spaces(vllm_config, kv_cache_config):
         not isinstance(deployment_revision, str) or not deployment_revision.strip()
     ):
         raise ValueError("openlake_model_revision must be a non-empty string")
-    # Version and frame the fields unambiguously; never reuse pre-revision keys.
+    # Same-size KV encodings fill identical slots, so only the key separates
+    # them. Workers can change cache_config while loading the model, so they
+    # use the scheduler's tag (see OpenLakeConnectorMetadata.model_tag).
+    cache_config = getattr(vllm_config, "cache_config", None)
+    model_dtype = str(getattr(model_config, "dtype", "") or "").removeprefix("torch.")
+    kv_cache_dtype = getattr(cache_config, "cache_dtype", None) or "auto"
+    # A scheduler in its own process sees those load-time rewrites only in the
+    # workers' KV cache specs, so key with the format the workers store.
+    specs = [_unwrap(g.kv_cache_spec) for g in groups]
+    if any(getattr(s, "cache_dtype_str", None) == "fp8_ds_mla" for s in specs):
+        kv_cache_dtype = "fp8_ds_mla"
+    elif kv_cache_dtype == "auto" and any(
+        getattr(getattr(s, "kv_quant_mode", None), "name", "") == "FP8_PER_TENSOR"
+        for s in specs
+    ):
+        # Only the llm-compressor kv_cache_scheme rewrite turns auto into fp8.
+        kv_cache_dtype = "fp8"
+    # KV cache dtype spellings that store the same bytes share entries. The
+    # Mamba dtypes below are keyed as written.
+    kv_cache_dtype = {"auto": model_dtype, "fp8": "fp8_e4m3"}.get(
+        kv_cache_dtype, kv_cache_dtype)
+    skip_layers = getattr(cache_config, "kv_cache_dtype_skip_layers", None) or ()
+    quantization_config = getattr(model_config, "quantization_config", None)
+    encoding = [
+        model_dtype,
+        str(kv_cache_dtype),
+        sorted(str(layer) for layer in skip_layers),
+        str(getattr(cache_config, "mamba_cache_dtype", None) or ""),
+        str(getattr(cache_config, "mamba_ssm_cache_dtype", None) or ""),
+        str(getattr(model_config, "quantization", None) or ""),
+        ("" if quantization_config is None
+         else _stable_config_value(quantization_config)),
+    ]
+    # Version and frame the fields unambiguously; never reuse older keys.
     tag_source = json.dumps(
-        ["openlake-kv-v2", model_name, revision, deployment_revision,
-         cache_prefix, compression_tag],
-        separators=(",", ":"), ensure_ascii=True,
+        ["openlake-kv-v3", model_name, revision, deployment_revision,
+         cache_prefix, compression_tag, *encoding],
+        separators=(",", ":"), ensure_ascii=True, sort_keys=True,
     ).encode("utf-8")
     model_tag = hashlib.blake2b(tag_source, digest_size=12).digest()
     group_keys = [
@@ -1149,6 +1225,7 @@ class OpenLakeWorker:
         self.kv_send_thread: "KVCacheSendingThread | None" = None
         self.kv_recv_threads: list[KVCacheRecvingThread] = []
         self.recv_request_queue: queue.Queue = queue.Queue()
+        self._warned_untagged_meta = False
         _require_fixed_hash_seed()
         import openlake_client
         from vllm.distributed.parallel_state import (
@@ -1394,6 +1471,17 @@ class OpenLakeWorker:
             return self._get_finished_open(finished_req_ids, meta)
 
     def _get_finished_open(self, finished_req_ids: set[str], meta):
+        # Key with the scheduler's tag, not one built from this worker's config.
+        model_tag = getattr(meta, "model_tag", None)
+        if model_tag is not None:
+            for group in self.group_keys:
+                group.model_tag = model_tag
+        elif self.group_keys and not self._warned_untagged_meta:
+            self._warned_untagged_meta = True
+            logger.warning(
+                "openlake: connector metadata has no model tag; this worker keys "
+                "with its own tag and may miss entries the scheduler finds"
+            )
         for request in meta.requests:
             if request.load is not None and request.load.can_load:
                 self.recv_request_queue.put(request)
@@ -1548,6 +1636,7 @@ class OpenLakeScheduler:
         groups, self._group_keys, self._sched_bs, self._hash_bs, use_eagle = (
             _group_key_spaces(vllm_config, kv_cache_config)
         )
+        self._model_tag = self._group_keys[0].model_tag if self._group_keys else None
         self._kv_cache_groups = groups
         self.tp_size = parallel.tensor_parallel_size
         self.pp_size = parallel.pipeline_parallel_size
@@ -1695,7 +1784,9 @@ class OpenLakeScheduler:
                 tracker.reset()
             self._unfinished_requests.pop(req_id, None)
 
-        meta = OpenLakeConnectorMetadata(self._unfinished_request_ids, preempted_ids)
+        meta = OpenLakeConnectorMetadata(
+            self._unfinished_request_ids, preempted_ids, self._model_tag
+        )
 
         for request in scheduler_output.scheduled_new_reqs:
             load = self._loads.pop(request.req_id, None)
