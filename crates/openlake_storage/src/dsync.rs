@@ -185,6 +185,14 @@ impl LockGuard {
     }
 }
 
+/// Release `uid`'s lock on every peer, best effort.
+async fn release_lock(peers: Vec<Rc<dyn LockPeer>>, resource: String, uid: String) {
+    let releases = peers.iter().map(|p| async {
+        let _ = p.lock_release(&resource, &uid).await;
+    });
+    join_all(releases).await;
+}
+
 impl Drop for LockGuard {
     fn drop(&mut self) {
         // Stop the refresh task on the next iteration boundary.
@@ -196,18 +204,7 @@ impl Drop for LockGuard {
             return;
         };
 
-        compio::runtime::spawn(async move {
-            let releases = peers.iter().map(|p| {
-                let p = p.clone();
-                let res = resource.clone();
-                let uid = uid.clone();
-                async move {
-                    let _ = p.lock_release(&res, &uid).await;
-                }
-            });
-            join_all(releases).await;
-        })
-        .detach();
+        compio::runtime::spawn(release_lock(peers, resource, uid)).detach();
     }
 }
 
@@ -257,21 +254,7 @@ fn spawn_refresh_task(
             }
             if not_found > tolerance {
                 state.lost.store(true, Ordering::Release);
-                let res = resource.clone();
-                let uid = uid.clone();
-                let peers = peers.clone();
-                compio::runtime::spawn(async move {
-                    let releases = peers.iter().map(|p| {
-                        let p = p.clone();
-                        let res = res.clone();
-                        let uid = uid.clone();
-                        async move {
-                            let _ = p.lock_release(&res, &uid).await;
-                        }
-                    });
-                    join_all(releases).await;
-                })
-                .detach();
+                compio::runtime::spawn(release_lock(peers, resource, uid)).detach();
                 return;
             }
         }
@@ -420,6 +403,22 @@ mod tests {
         // Drop spawns release; yield once so the detached task runs.
         compio::runtime::time::sleep(Duration::from_millis(10)).await;
         let _g2 = c.acquire("k", Duration::from_secs(1)).await.unwrap();
+    }
+
+    #[compio::test]
+    async fn release_lock_clears_every_peer() {
+        let peers: Vec<Rc<FakePeer>> = (0..3).map(|_| Rc::new(FakePeer::new())).collect();
+        let expiry = Instant::now() + Duration::from_secs(30);
+        for p in &peers {
+            p.state
+                .borrow_mut()
+                .insert("k".into(), ("uid-1".into(), expiry));
+        }
+        let dyn_peers: Vec<Rc<dyn LockPeer>> = peers.iter().map(|p| p.clone() as _).collect();
+
+        release_lock(dyn_peers, "k".into(), "uid-1".into()).await;
+
+        assert!(peers.iter().all(|p| p.state.borrow().is_empty()));
     }
 
     #[test]
