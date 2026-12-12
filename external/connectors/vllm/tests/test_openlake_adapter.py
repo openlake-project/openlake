@@ -83,6 +83,10 @@ def _install_import_stubs() -> None:
     math_utils.cdiv = lambda a, b: math.ceil(a / b)
 
     _module("vllm.v1")
+    _module("vllm.v1.attention")
+    _module("vllm.v1.attention.backends")
+    attention_utils = _module("vllm.v1.attention.backends.utils")
+    attention_utils.NULL_BLOCK_ID = 0
     _module("vllm.v1.core")
     kv_cache_utils = _module("vllm.v1.core.kv_cache_utils")
 
@@ -833,11 +837,24 @@ class OpenLakeRankNamespaceTests(unittest.TestCase):
         v3_source = (b'["openlake-kv-v3","org/model","commit-a","","","",'
                      b'"bfloat16","bfloat16",[],"","","",""]')
         v3_tag = __import__("hashlib").blake2b(v3_source, digest_size=12).digest()
-        self.assertEqual(self._encoding_key()[32:44], v3_tag)
+        self.assertNotEqual(self._encoding_key()[32:44], v3_tag)
+        v4_source = (b'["openlake-kv-v4","org/model","commit-a","","","",'
+                     b'"bfloat16","bfloat16",[],"","","",""]')
+        v4_tag = __import__("hashlib").blake2b(v4_source, digest_size=12).digest()
+        self.assertEqual(self._encoding_key()[32:44], v4_tag)
         self.assertNotEqual(
             self._model_key(SimpleNamespace(model="b\0c"), {"cache_prefix": "a"}),
             self._model_key(SimpleNamespace(model="c"), {"cache_prefix": "a\0b"}),
         )
+
+    def test_namespace_version_is_pinned(self):
+        # v4 never reuses v2 or v3 entries, which can hold the null block. If a
+        # merge changes this source, move past every version that shipped
+        # without the null-block skip.
+        source = b'["openlake-kv-v4","org/model","","","","","","",[],"","","",""]'
+        tag = __import__("hashlib").blake2b(source, digest_size=12).digest()
+        key = self._model_key(SimpleNamespace(model="org/model"))
+        self.assertEqual(key[32:44], tag)
 
     def test_revision_keys_are_stable_across_python_processes(self):
         code = (
@@ -1128,7 +1145,7 @@ class OpenLakeSavePreemptionTests(unittest.TestCase):
         )
         self.sender = ADAPTER.KVCacheSendingThread(
             self.client, [group], 16, 0, [(0, 0, 0, 0)],
-            SimpleNamespace(addrs_for=lambda block: [(1000 + block * 1000, 16)]),
+            SimpleNamespace(addrs_for=lambda block: [(block * 1000, 16)]),
             SimpleNamespace(lcm_block_size=16, store_mask=lambda *a, **kw: [None]),
             threading.Event(), [1],
         )
@@ -1143,7 +1160,7 @@ class OpenLakeSavePreemptionTests(unittest.TestCase):
         self.worker.load_async = True
         self.worker.finished_store_req = set()
 
-    def enqueue(self, block=0, *, req_id="request", hashes=None, preempted=()):
+    def enqueue(self, block=1, *, req_id="request", hashes=None, preempted=()):
         hashes = hashes or [b"prefix"]
         request = ADAPTER.ReqMeta(
             req_id, 16 * len(hashes), ([block] * len(hashes),), hashes,
@@ -1163,7 +1180,7 @@ class OpenLakeSavePreemptionTests(unittest.TestCase):
         old = self.enqueue()
         self.sender.delete_finished_stored_request("request")
         self.memory[1000] = "bytes-reused-by-another-request"
-        resumed = self.enqueue(1)
+        resumed = self.enqueue(2)
 
         self.sender._handle_request(old)
         self.assertEqual(self.writes, [])
@@ -1179,7 +1196,7 @@ class OpenLakeSavePreemptionTests(unittest.TestCase):
     def test_multiple_stale_chunks_do_not_change_new_generation_counters(self):
         stale = [self.enqueue() for _ in range(3)]
         self.sender.delete_finished_stored_request("request")
-        resumed = [self.enqueue(1), self.enqueue(1, hashes=[b"prefix", b"next"])]
+        resumed = [self.enqueue(2), self.enqueue(2, hashes=[b"prefix", b"next"])]
         for request in stale:
             self.sender._handle_request(request)
         self.assertEqual(self.sender.stored_requests["request"], 2)
@@ -1254,7 +1271,7 @@ class OpenLakeSavePreemptionTests(unittest.TestCase):
         self.assertNotIn("request", self.sender.stored_requests)
         self.assertNotIn("request", self.sender._saved_offset)
         self.memory[1000] = "reused-after-preemption-returned"
-        resumed = self.enqueue(1)
+        resumed = self.enqueue(2)
         self.sender._handle_request(resumed)
         self.assertEqual(self.writes[-1], (b"prefix", "resumed-prefix-bytes"))
         self.assertEqual(self.sender.stored_requests["request"], 0)
@@ -1305,7 +1322,7 @@ class OpenLakeSavePreemptionTests(unittest.TestCase):
                 self.assertNotIn("request", self.sender._compression_stopped_requests)
                 self.sender.compression = None
                 self.client.put_batch.side_effect = normal_put
-                self.sender._handle_request(self.enqueue(1))
+                self.sender._handle_request(self.enqueue(2))
                 self.assertEqual(self.sender.stored_requests["request"], 0)
                 self.assertEqual(self.writes[-1], (b"prefix", "resumed-prefix-bytes"))
                 self.assertEqual(self.finish(), {"request"})
@@ -1338,7 +1355,7 @@ class OpenLakeSavePreemptionTests(unittest.TestCase):
         meta = ADAPTER.OpenLakeConnectorMetadata({"request"}, {"request"})
         connector.handle_preemptions(meta)
         self.assertNotIn("request", self.worker.finished_store_req)
-        resumed = self.enqueue(1, preempted={"request"})
+        resumed = self.enqueue(2, preempted={"request"})
         self.sender._handle_request(old)
         self.assertEqual(self.sender.stored_requests["request"], 1)
         self.sender._handle_request(resumed)
@@ -1357,7 +1374,7 @@ class OpenLakeSavePreemptionTests(unittest.TestCase):
         self.worker.handle_preemptions(
             ADAPTER.OpenLakeConnectorMetadata(set(), {"request"})
         )
-        resumed = self.enqueue(1)
+        resumed = self.enqueue(2)
         self.sender._handle_request(old)
         self.sender.compression.encode.assert_not_called()
         self.client.batch_is_exist.assert_not_called()
@@ -1478,6 +1495,44 @@ class OpenLakeSchedulerLookupTests(unittest.TestCase):
         )
         self.assertEqual(scheduler._loads[request.request_id],
                          ADAPTER.PendingLoad(992, 1008))
+
+    def test_full_prompt_hit_is_searched_again_below_the_last_token(self):
+        # Mamba align keeps states only at prefill chunk ends, so a full-prompt
+        # hit says nothing about the boundary one block earlier.
+        for states, expected in (({1024}, (0, False)), ({960, 1024}, (960, True))):
+            with self.subTest(states=states):
+                scheduler, request = self._make_scheduler(1024)
+                # A real hybrid: group 0 stays full attention, group 1 is not.
+                scheduler._group_keys.append(ADAPTER.GroupKeys(
+                    1, SimpleNamespace(block_size=16), 16,
+                ))
+                scheduler._group_keys[1].manager = object()
+                scheduler._namespaces_by_group *= 2
+                scheduler._coord.lookup_mask.return_value = (None, None)
+                scheduler._coord.find_longest_cache_hit.side_effect = (
+                    lambda _hashes, max_length, _pool: (
+                        None, max((s for s in states if s <= max_length), default=0),
+                    )
+                )
+
+                self.assertEqual(
+                    scheduler.get_num_new_matched_tokens(request, 0), expected,
+                )
+
+                scheduler._client.batch_is_exist.assert_called_once()
+                calls = scheduler._coord.find_longest_cache_hit.call_args_list
+                self.assertEqual([call.args[1] for call in calls], [1024, 1008])
+                self.assertIs(calls[0].args[2], calls[1].args[2])
+                self.assertEqual(
+                    scheduler._loads,
+                    {"request": ADAPTER.PendingLoad(0, 960)} if expected[0] else {},
+                )
+        # Full attention hits are prefix-closed, so the cut needs no search.
+        scheduler, request = self._make_scheduler(1024)
+        self.assertEqual(
+            scheduler.get_num_new_matched_tokens(request, 0), (1008, True),
+        )
+        scheduler._coord.find_longest_cache_hit.assert_called_once()
 
 
 class OpenLakeWorkerShutdownTests(unittest.TestCase):
@@ -1617,6 +1672,121 @@ class OpenLakeWorkerShutdownTests(unittest.TestCase):
         self.assertEqual(sender.request_queue.unfinished_tasks, 0)
         log_error.assert_called_once()
         client.close.assert_called_once_with()
+
+
+class OpenLakeNullBlockSaveTests(unittest.TestCase):
+    """vLLM's null block (block id 0) is a shared placeholder, not KV.
+
+    vLLM v0.26 puts it in block tables for sliding window blocks outside the
+    window (``add_local_computed_blocks``) and for Mamba "align" positions
+    inside a prefill chunk (``MambaManager.allocate_new_blocks``).
+    ``BlockPool.cache_full_blocks`` skips it, so saves must skip it as well.
+    """
+
+    def setUp(self):
+        self.hashes = [bytes([i]) * 32 for i in range(4)]
+        self.groups = [
+            ADAPTER.GroupKeys(g, SimpleNamespace(block_size=16), 16)
+            for g in range(2)
+        ]
+        self.chunk_of = {
+            group.key_for(h, (0, 0, 0, 0)): (group.g_idx, c)
+            for group in self.groups for c, h in enumerate(self.hashes)
+        }
+
+    def save(self, *tables, stored=(), compressed=False, tp_rank=0, put_step=1):
+        """Save each table in turn (one per step); return (group, chunk, block)."""
+        stored_keys = {k for k, chunk in self.chunk_of.items() if chunk in stored}
+        self.checked, puts = [], []
+
+        def exists(keys):
+            self.checked.extend(self.chunk_of[key] for key in keys)
+            return [int(key in stored_keys) for key in keys]
+
+        def put(keys, addresses, _sizes):
+            puts.extend(
+                (*self.chunk_of[key], address[0])
+                for key, address in zip(keys, addresses, strict=True)
+            )
+            return [0] * len(keys)
+
+        compression = SimpleNamespace(
+            max_batch_blocks=2, record_bytes=16,
+            encode=lambda scatters: (
+                [s[0][0] for s in scatters], [True] * len(scatters),
+            ),
+        )
+        sender = ADAPTER.KVCacheSendingThread(
+            SimpleNamespace(batch_is_exist=exists, put_batch=put),
+            self.groups, 16, tp_rank, [(0, 0, 0, 0)] * 2,
+            SimpleNamespace(addrs_for=lambda block: [(block, 16)]),
+            SimpleNamespace(lcm_block_size=16,
+                            store_mask=lambda *a, **kw: (None, None)),
+            threading.Event(), [put_step] * 2, enable_kv_event=True,
+            compression=compression if compressed else None,
+        )
+        for table in tables:
+            tokens = 16 * len(table[0])
+            sender.add_request(ADAPTER.ReqMeta(
+                "request", tokens, table, self.hashes, can_save=True,
+                num_prompt_tokens=64,
+            ))
+            sender._handle_request(sender.request_queue.get_nowait())
+            self.assertEqual(sender._saved_offset["request"], tokens)
+        self.events = [
+            (event.group_idx, self.hashes.index(event.block_hashes[0]))
+            for event in sender.get_kv_events()
+        ]
+        return puts
+
+    def assert_saves(self, tables, expected, **kwargs):
+        for compressed in (False, True):
+            with self.subTest(compressed=compressed):
+                puts = self.save(*tables, compressed=compressed, **kwargs)
+                self.assertEqual(puts, expected)
+                self.assertEqual(self.events, [(g, c) for g, c, _ in expected])
+                self.assertCountEqual(
+                    self.checked,
+                    [(g, c) for g, c, _ in expected] + list(kwargs.get("stored", ())),
+                )
+
+    def test_sliding_window_blocks_outside_window_are_not_stored(self):
+        # After a prefix hit vLLM pads blocks before the window with nulls.
+        self.assert_saves([([0, 0, 13, 14], [1, 2, 3, 4])], [
+            (0, 2, 13), (0, 3, 14), (1, 0, 1), (1, 1, 2), (1, 2, 3), (1, 3, 4),
+        ])
+
+    def test_mamba_align_positions_inside_prefill_chunk_are_not_stored(self):
+        # Two prefill chunks of two blocks each; the second saves from 32.
+        self.assert_saves([([1, 2], [0, 12]), ([1, 2, 3, 4], [0, 12, 0, 14])], [
+            (0, 0, 1), (0, 1, 2), (1, 1, 12), (0, 2, 3), (0, 3, 4), (1, 3, 14),
+        ])
+
+    def test_existing_keys_are_still_skipped_around_null_blocks(self):
+        self.assert_saves(
+            [([1, 2, 3, 4], [0, 0, 13, 14])],
+            [(0, 1, 2), (0, 2, 3), (0, 3, 4), (1, 3, 14)],
+            stored={(0, 0), (1, 2)},
+        )
+
+    def test_chunks_beyond_the_block_table_are_skipped(self):
+        with self.assertLogs(ADAPTER.logger, "DEBUG") as logs:
+            self.assert_saves([([1, 2, 3, 4], [11])], [
+                (0, 0, 1), (0, 1, 2), (0, 2, 3), (0, 3, 4), (1, 0, 11),
+            ])
+        self.assertIn("no source block for chunk 1 of group 1", logs.output[0])
+        self.assertEqual(logs.records[0].levelno, logging.DEBUG)
+
+    def test_step_with_only_null_blocks_still_advances_the_offset(self):
+        self.assert_saves([([0, 0], [0, 0])], [])
+
+    def test_tp_ranks_skip_null_blocks_in_their_stripe(self):
+        table = ([1, 2, 3, 4], [0, 0, 13, 14])
+        for rank, expected in (
+            (0, [(0, 0, 1), (0, 2, 3), (1, 3, 14)]),
+            (1, [(0, 1, 2), (0, 3, 4), (1, 2, 13)]),
+        ):
+            self.assert_saves([table], expected, tp_rank=rank, put_step=2)
 
 
 if __name__ == "__main__":
