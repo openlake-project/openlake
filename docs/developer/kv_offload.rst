@@ -43,8 +43,8 @@ worker before starting Python, for example ``PYTHONHASHSEED=0 vllm serve
 Changing this environment variable after Python has started does not
 change that process's hash seed.
 
-Model revisions in the vLLM cache
---------------------------------
+Model revisions and KV encodings in the vLLM cache
+--------------------------------------------------
 
 The vLLM connector namespaces cached KV by model name and the resolved
 Hugging Face commit (``model_config.hf_config._commit_hash``), falling back
@@ -57,8 +57,53 @@ set ``"openlake_model_revision": "weights-release-2026-10-31"`` in
 change and use the same value on all workers serving those weights.
 The connector does not hash weight files or detect in-place updates.
 
-This changes the cache namespace version, so upgrading starts with a cold
-external KV cache instead of reusing entries from the old namespace.
+The namespace also includes settings that change the stored KV bytes without
+changing the slot size: the model dtype, ``--kv-cache-dtype`` (``auto`` counts
+as the model dtype and ``fp8`` as ``fp8_e4m3``),
+``--kv-cache-dtype-skip-layers``, ``--mamba-cache-dtype``,
+``--mamba-ssm-cache-dtype``, and ``--quantization`` with
+``--quantization-config``. For example, a bfloat16 checkpoint with
+``--dtype auto`` runs in float16 on V100/T4 and in bfloat16 on A100/H100, so
+those fleets no longer share entries. The scheduler computes this namespace
+and its workers use it.
+
+vLLM sometimes changes the KV cache dtype on the workers while the model
+loads. For example, sparse MLA backends for DeepSeek V3.2 and V4 store ``fp8``
+(and on one backend ``auto``) as ``fp8_ds_mla``, and llm-compressor
+checkpoints with a ``kv_cache_scheme`` turn ``auto`` into ``fp8``. The
+scheduler reads these two changes from the KV cache specs the workers report,
+so the namespace follows what the workers store whether or not they run in the
+scheduler's process. One case remains: the scheduler sees only the first layer
+of each group of same-type layers. If that layer is skipped by
+``--kv-cache-dtype-skip-layers``, the change is missed when the workers run in
+their own processes, so such a deployment does not share entries with one
+whose worker runs in the engine-core process (vLLM's ``uni`` executor, the
+default when TP, PP, prefill context parallelism and DP are all 1, or
+``external_launcher``). This costs hits, not correctness. Other
+backend-specific formats are not in the namespace; in vLLM v0.26 each of them
+has its own slot size, which the server checks.
+
+The connector does not detect every encoding difference. Use different
+``cache_prefix`` values for deployments that differ in:
+
+* KV memory layout, for example FlashAttention on H100 (NHD) and FlashInfer
+  on B200 or the CPU backend (HND), or ``VLLM_KV_CACHE_LAYOUT``;
+* the attention backend chosen for the same flags, for example on different
+  GPUs;
+* the fp8 format on ROCm (``float8_e4m3fnuz`` on MI300, ``float8_e4m3fn`` on
+  newer GPUs);
+* ``--cp-kv-cache-interleave-size`` or ``--dcp-kv-cache-interleave-size``
+  when decode context parallelism is above 1;
+* the speculative decoding draft model, ``hf_overrides``, or other options
+  that change the model definition such as ``--hf-config-path`` and
+  ``--model-impl``.
+
+With ``--calculate-kv-scales`` each instance picks its own fp8 scales, so do
+not share an external KV cache between such instances.
+
+Changing which fields the namespace includes also changes its version, so
+upgrading starts with a cold external KV cache instead of reusing entries
+from the old namespace.
 
 KV Offload Architecture
 =======================
