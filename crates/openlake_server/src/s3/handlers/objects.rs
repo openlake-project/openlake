@@ -1398,6 +1398,13 @@ mod tests {
         payload: &[u8],
         expected_len: u64,
     ) -> crate::s3::body_source::ChunkedBodyStream {
+        chunked_body_chunks(&[payload], expected_len)
+    }
+
+    fn chunked_body_chunks(
+        chunks: &[&[u8]],
+        expected_len: u64,
+    ) -> crate::s3::body_source::ChunkedBodyStream {
         use crate::s3::body_source::ChunkedBodyStream;
         use aws_credential_types::Credentials;
         use aws_sigv4::sign::v4::SigningParams;
@@ -1420,17 +1427,21 @@ mod tests {
             .unwrap();
 
         let seed = "f".repeat(64);
-        let body = bytes::Bytes::copy_from_slice(payload);
-        let sig = aws_sigv4::sign::v4::sign_chunk(&body, &seed, &params)
-            .unwrap()
-            .signature()
-            .to_string();
+        let mut sig = seed.clone();
         let mut wire = Vec::new();
-        wire.extend_from_slice(
-            format!("{:x};chunk-signature={}\r\n", payload.len(), sig).as_bytes(),
-        );
-        wire.extend_from_slice(payload);
-        wire.extend_from_slice(b"\r\n");
+        for payload in chunks {
+            let body = bytes::Bytes::copy_from_slice(payload);
+            let next = aws_sigv4::sign::v4::sign_chunk(&body, &sig, &params)
+                .unwrap()
+                .signature()
+                .to_string();
+            wire.extend_from_slice(
+                format!("{:x};chunk-signature={}\r\n", payload.len(), next).as_bytes(),
+            );
+            wire.extend_from_slice(payload);
+            wire.extend_from_slice(b"\r\n");
+            sig = next;
+        }
         let zero_sig = aws_sigv4::sign::v4::sign_chunk(&bytes::Bytes::new(), &sig, &params)
             .unwrap()
             .signature()
@@ -1500,5 +1511,48 @@ mod tests {
             stored.extend_from_slice(&b);
         }
         assert_eq!(stored, payload);
+    }
+
+    #[compio::test]
+    async fn aws_chunked_rejects_trailing_chunk_after_declared_length() {
+        let (_dirs, engine) = chunked_engine().await;
+        let first = vec![b'a'; 40];
+        let second = vec![b'b'; 40];
+        let mut stream = chunked_body_chunks(&[&first, &second], 40);
+        let err = engine
+            .put("bucket", "key", 40, &mut stream, None, None)
+            .await
+            .expect_err("trailing chunk beyond x-amz-decoded-content-length must be rejected");
+        assert!(
+            format!("{err}").contains("x-amz-decoded-content-length"),
+            "unexpected error: {err}"
+        );
+        assert!(engine.get("bucket", "key").await.is_err());
+    }
+
+    #[compio::test]
+    async fn aws_chunked_accepts_multiple_chunks_summing_to_declared_length() {
+        let (_dirs, engine) = chunked_engine().await;
+        let first = vec![b'a'; 40];
+        let second = vec![b'b'; 40];
+        let mut stream = chunked_body_chunks(&[&first, &second], 80);
+        let info = engine
+            .put("bucket", "key", 80, &mut stream, None, None)
+            .await
+            .unwrap();
+        assert_eq!(info.size, 80);
+
+        let (_, mut got) = engine.get("bucket", "key").await.unwrap();
+        let mut stored = Vec::new();
+        loop {
+            let b = got.read().await.unwrap();
+            if b.is_empty() {
+                break;
+            }
+            stored.extend_from_slice(&b);
+        }
+        let mut expected = first.clone();
+        expected.extend_from_slice(&second);
+        assert_eq!(stored, expected);
     }
 }

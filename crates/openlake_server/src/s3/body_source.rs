@@ -279,6 +279,18 @@ impl ByteStream for ChunkedBodyStream {
         let payload =
             bytes::Bytes::copy_from_slice(&self.chunk_buf[self.chunk_pos..self.chunk_pos + avail]);
         self.chunk_pos += avail;
+
+        // The engine stops reading once it has consumed the declared
+        // length, so the terminal frame is only ever seen here.
+        if self.decoded == self.expected_len {
+            if self.fetch_chunk().await? {
+                return Err(IoError::Decode(format!(
+                    "aws-chunked: trailing data beyond declared x-amz-decoded-content-length {}",
+                    self.expected_len
+                )));
+            }
+            self.finished = true;
+        }
         Ok(payload)
     }
 
