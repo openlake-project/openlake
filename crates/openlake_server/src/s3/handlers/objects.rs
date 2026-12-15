@@ -1405,6 +1405,21 @@ mod tests {
         chunks: &[&[u8]],
         expected_len: u64,
     ) -> crate::s3::body_source::ChunkedBodyStream {
+        chunked_body_wire(chunks, expected_len, true)
+    }
+
+    fn chunked_body_unterminated(
+        chunks: &[&[u8]],
+        expected_len: u64,
+    ) -> crate::s3::body_source::ChunkedBodyStream {
+        chunked_body_wire(chunks, expected_len, false)
+    }
+
+    fn chunked_body_wire(
+        chunks: &[&[u8]],
+        expected_len: u64,
+        terminal: bool,
+    ) -> crate::s3::body_source::ChunkedBodyStream {
         use crate::s3::body_source::ChunkedBodyStream;
         use aws_credential_types::Credentials;
         use aws_sigv4::sign::v4::SigningParams;
@@ -1446,7 +1461,9 @@ mod tests {
             .unwrap()
             .signature()
             .to_string();
-        wire.extend_from_slice(format!("0;chunk-signature={}\r\n\r\n", zero_sig).as_bytes());
+        if terminal {
+            wire.extend_from_slice(format!("0;chunk-signature={}\r\n\r\n", zero_sig).as_bytes());
+        }
 
         ChunkedBodyStream::new(
             axum::body::Body::from(wire),
@@ -1541,6 +1558,89 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(info.size, 80);
+
+        let (_, mut got) = engine.get("bucket", "key").await.unwrap();
+        let mut stored = Vec::new();
+        loop {
+            let b = got.read().await.unwrap();
+            if b.is_empty() {
+                break;
+            }
+            stored.extend_from_slice(&b);
+        }
+        let mut expected = first.clone();
+        expected.extend_from_slice(&second);
+        assert_eq!(stored, expected);
+    }
+
+    #[compio::test]
+    async fn aws_chunked_rejects_zero_length_with_payload() {
+        let (_dirs, engine) = chunked_engine().await;
+        let payload = vec![b'a'; 40];
+        let mut stream = chunked_body_chunks(&[&payload], 0);
+        let err = engine
+            .put("bucket", "key", 0, &mut stream, None, None)
+            .await
+            .expect_err("zero-length declaration with a data chunk must be rejected");
+        assert!(
+            matches!(
+                &err,
+                openlake_storage::StorageError::Io(openlake_io::IoError::Decode(m))
+                    if m.contains("payload exceeds declared x-amz-decoded-content-length")
+            ),
+            "unexpected error: {err}"
+        );
+        assert!(engine.get("bucket", "key").await.is_err());
+    }
+
+    #[compio::test]
+    async fn aws_chunked_accepts_zero_length_terminal_chunk() {
+        let (_dirs, engine) = chunked_engine().await;
+        let mut stream = chunked_body_chunks(&[], 0);
+        let info = engine
+            .put("bucket", "key", 0, &mut stream, None, None)
+            .await
+            .unwrap();
+        assert_eq!(info.size, 0);
+
+        let (_, mut got) = engine.get("bucket", "key").await.unwrap();
+        assert!(got.read().await.unwrap().is_empty());
+    }
+
+    #[compio::test]
+    async fn aws_chunked_rejects_missing_terminal_chunk() {
+        let (_dirs, engine) = chunked_engine().await;
+        let first = vec![b'a'; 40];
+        let second = vec![b'b'; 40];
+        let mut stream = chunked_body_unterminated(&[&first, &second], 80);
+        let err = engine
+            .put("bucket", "key", 80, &mut stream, None, None)
+            .await
+            .expect_err("aws-chunked body without a terminal chunk must be rejected");
+        assert!(
+            matches!(
+                &err,
+                openlake_storage::StorageError::Io(openlake_io::IoError::Io(e))
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof
+            ),
+            "unexpected error: {err}"
+        );
+        assert!(engine.get("bucket", "key").await.is_err());
+    }
+
+    #[compio::test]
+    async fn aws_chunked_streams_multiple_chunks_through_ec_path() {
+        use openlake_storage::DEFAULT_INLINE_THRESHOLD;
+        let (_dirs, engine) = chunked_engine().await;
+        let first = vec![b'a'; DEFAULT_INLINE_THRESHOLD / 2 + 1];
+        let second = vec![b'b'; DEFAULT_INLINE_THRESHOLD / 2 + 1];
+        let total = (first.len() + second.len()) as u64;
+        let mut stream = chunked_body_chunks(&[&first, &second], total);
+        let info = engine
+            .put("bucket", "key", total, &mut stream, None, None)
+            .await
+            .unwrap();
+        assert_eq!(info.size, total);
 
         let (_, mut got) = engine.get("bucket", "key").await.unwrap();
         let mut stored = Vec::new();
