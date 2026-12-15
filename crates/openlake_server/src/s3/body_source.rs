@@ -113,6 +113,11 @@ pub struct ChunkedBodyStream {
     secret: String,
     region: String,
     request_time: SystemTime,
+    /// Value of `x-amz-decoded-content-length`. The decoded payload must
+    /// match this exactly, otherwise the object would be silently
+    /// truncated (or padded) relative to what the client declared.
+    expected_len: u64,
+    decoded: u64,
     finished: bool,
 }
 
@@ -125,6 +130,7 @@ impl ChunkedBodyStream {
         secret: String,
         region: String,
         request_time: SystemTime,
+        expected_len: u64,
     ) -> Self {
         Self {
             inner: AxumBodyStream::new(body),
@@ -136,6 +142,8 @@ impl ChunkedBodyStream {
             secret,
             region,
             request_time,
+            expected_len,
+            decoded: 0,
             finished: false,
         }
     }
@@ -175,6 +183,26 @@ impl ChunkedBodyStream {
                     .ok_or_else(|| IoError::Decode("aws-chunked: header missing ';'".into()))?;
                 let size = usize::from_str_radix(size_hex.trim(), 16)
                     .map_err(|_| IoError::Decode("aws-chunked: bad chunk size".into()))?;
+
+                // Fail closed on any mismatch between the declared
+                // decoded length and the payload the client actually
+                // sends. Without this, the engine reads exactly the
+                // declared size and reports success, quietly dropping
+                // the rest of the chunks.
+                if size == 0 {
+                    if self.decoded != self.expected_len {
+                        return Err(IoError::Decode(format!(
+                            "aws-chunked: decoded {} bytes but x-amz-decoded-content-length declared {}",
+                            self.decoded, self.expected_len
+                        )));
+                    }
+                } else if self.decoded.saturating_add(size as u64) > self.expected_len {
+                    return Err(IoError::Decode(format!(
+                        "aws-chunked: payload exceeds declared x-amz-decoded-content-length {}",
+                        self.expected_len
+                    )));
+                }
+
                 let sig = sig
                     .strip_prefix("chunk-signature=")
                     .ok_or_else(|| IoError::Decode("aws-chunked: missing chunk-signature".into()))?
@@ -205,6 +233,7 @@ impl ChunkedBodyStream {
                 self.chunk_pos = 0;
                 self.carry.drain(..size + 2);
                 self.running_sig = new_running;
+                self.decoded += size as u64;
                 return Ok(size != 0);
             }
             // No CRLF yet — read more bytes from the inner body.
@@ -250,6 +279,18 @@ impl ByteStream for ChunkedBodyStream {
         let payload =
             bytes::Bytes::copy_from_slice(&self.chunk_buf[self.chunk_pos..self.chunk_pos + avail]);
         self.chunk_pos += avail;
+
+        // The engine stops reading once it has consumed the declared
+        // length, so the terminal frame is only ever seen here.
+        if self.decoded == self.expected_len {
+            if self.fetch_chunk().await? {
+                return Err(IoError::Decode(format!(
+                    "aws-chunked: trailing data beyond declared x-amz-decoded-content-length {}",
+                    self.expected_len
+                )));
+            }
+            self.finished = true;
+        }
         Ok(payload)
     }
 
@@ -295,6 +336,7 @@ impl BodySource {
         secret: String,
         region: String,
         request_time: SystemTime,
+        expected_len: u64,
     ) -> Self {
         BodySource::Chunked(ChunkedBodyStream::new(
             body,
@@ -303,6 +345,7 @@ impl BodySource {
             secret,
             region,
             request_time,
+            expected_len,
         ))
     }
 }

@@ -2607,17 +2607,34 @@ async fn drain_inline_payload(
                 format!("inline put: source ended at {total}/{payload_len}"),
             )));
         }
-        let take = (payload_len - total).min(chunk.len());
-        let frame = if take < chunk.len() {
-            bytes::Bytes::slice(&chunk, ..take)
-        } else {
-            chunk
-        };
-        hasher.update(&frame);
-        total += frame.len();
-        frames.push(frame);
+        if chunk.len() > payload_len - total {
+            return Err(excess_bytes(payload_len as u64));
+        }
+        hasher.update(&chunk);
+        total += chunk.len();
+        frames.push(chunk);
     }
+    ensure_source_exhausted(src, payload_len as u64).await?;
     Ok((frames, hex::encode(hasher.finalize())))
+}
+
+fn excess_bytes(size: u64) -> IoError {
+    IoError::InvalidArgument(format!(
+        "put: source produced more than the declared {size} bytes"
+    ))
+}
+
+/// The engine consumes exactly `size` bytes, so it never asks the
+/// source for another frame. Probe once after the declared length is
+/// consumed: a source that still yields data (for example an
+/// aws-chunked body whose trailing frames were never fetched) must be
+/// rejected instead of silently truncated. The caller is responsible
+/// for rejecting surplus delivered inside the final frame.
+async fn ensure_source_exhausted(src: &mut dyn ByteStream, size: u64) -> openlake_io::IoResult<()> {
+    if !src.read().await?.is_empty() {
+        return Err(excess_bytes(size));
+    }
+    Ok(())
 }
 
 fn check_content_md5(expected: Option<[u8; 16]>, etag: &str) -> StorageResult<()> {
@@ -2900,6 +2917,11 @@ async fn encode_and_write_stripes(
         }
     }
 
+    if !carry.is_empty() {
+        return Err(excess_bytes(size));
+    }
+    ensure_source_exhausted(src, size).await?;
+
     let sinks: Vec<Box<dyn ByteSink>> = slots
         .into_iter()
         .map(|s| s.expect("every sink slot must hold a sink at end of stripe loop"))
@@ -3109,6 +3131,20 @@ mod tests {
     use openlake_io::stream::{read_full, VecByteStream};
     use openlake_io::LocalFsBackend;
     use tempfile::TempDir;
+
+    #[compio::test]
+    async fn ensure_source_exhausted_rejects_a_source_with_extra_data() {
+        let mut src = VecByteStream::new(b"ab".to_vec());
+        let err = ensure_source_exhausted(&mut src, 1).await.unwrap_err();
+        assert!(matches!(err, IoError::InvalidArgument(_)), "{err:?}");
+    }
+
+    #[compio::test]
+    async fn drain_inline_payload_rejects_surplus_in_the_final_frame() {
+        let mut src = VecByteStream::new(b"abcd".to_vec());
+        let err = drain_inline_payload(&mut src, 2).await.unwrap_err();
+        assert!(matches!(err, IoError::InvalidArgument(_)), "{err:?}");
+    }
 
     fn local_cluster(n: usize, set_size: usize) -> ClusterConfig {
         ClusterConfig {

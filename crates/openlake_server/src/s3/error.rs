@@ -105,9 +105,30 @@ fn map_storage(e: &StorageError) -> (StatusCode, String, String) {
         StorageError::InconsistentMeta { .. } => {
             (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable")
         }
-        StorageError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
+        StorageError::Io(err) => map_io(err),
     };
     (status, code.to_owned(), e.to_string())
+}
+
+fn map_io(err: &openlake_io::IoError) -> (StatusCode, &'static str) {
+    match err {
+        // The signed body does not hash to what the client declared.
+        openlake_io::IoError::Decode(msg) if msg == "sha256 mismatch" => {
+            (StatusCode::BAD_REQUEST, "XAmzContentSHA256Mismatch")
+        }
+        // aws-chunked framing faults and the engine's exact-size probe
+        // are client errors. Without this they would surface as 500 and
+        // SDKs would retry the whole upload.
+        openlake_io::IoError::Decode(msg) if msg.starts_with("aws-chunked:") => {
+            (StatusCode::BAD_REQUEST, "IncompleteBody")
+        }
+        openlake_io::IoError::InvalidArgument(msg)
+            if msg.starts_with("put: source produced more") =>
+        {
+            (StatusCode::BAD_REQUEST, "IncompleteBody")
+        }
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "InternalError"),
+    }
 }
 
 #[derive(Serialize)]
@@ -135,4 +156,40 @@ fn encode_error_xml(code: &str, message: &str, resource: &str) -> Vec<u8> {
 /// Fallback response for paths that don't match any registered route.
 pub async fn not_found(_req: Request) -> Response {
     AppError::Malformed("no route matches method+path").into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openlake_io::IoError;
+
+    #[test]
+    fn aws_chunked_framing_errors_map_to_400() {
+        let (status, code) = map_io(&IoError::Decode("aws-chunked: bad chunk size".into()));
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(code, "IncompleteBody");
+    }
+
+    #[test]
+    fn sha_mismatch_maps_to_xamzcontent_mismatch() {
+        let (status, code) = map_io(&IoError::Decode("sha256 mismatch".into()));
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(code, "XAmzContentSHA256Mismatch");
+    }
+
+    #[test]
+    fn engine_overrun_maps_to_400() {
+        let err =
+            IoError::InvalidArgument("put: source produced more than the declared 4 bytes".into());
+        let (status, code) = map_io(&err);
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(code, "IncompleteBody");
+    }
+
+    #[test]
+    fn unrelated_io_errors_stay_500() {
+        let (status, code) = map_io(&IoError::Decode("bucket meta bad magic".into()));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(code, "InternalError");
+    }
 }
