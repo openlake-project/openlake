@@ -121,6 +121,74 @@ struct Node {
 }
 unsafe impl Send for Node {}
 
+/// A KV key is the fixed 54-byte slot header; the server stores exactly that
+/// many bytes, so anything shorter cannot be compared and anything longer can
+/// never match a committed key. Checked before any unsafe pointer work.
+fn check_key(key: &[u8], index: usize) -> Result<(), String> {
+    if key.len() != HDR {
+        return Err(format!(
+            "key {index} is {} bytes, expected the {HDR}-byte KV key",
+            key.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Byte offset of `slot` in the mapping. A slot index comes from the server;
+/// trusting it is what an out-of-bounds read or write would be made of.
+fn slot_offset(n: &Node, slot: u32) -> Result<usize, String> {
+    if n.slot_bytes == 0 {
+        return Err(format!("slot {slot} requested from an empty slab"));
+    }
+    let offset = (slot as usize)
+        .checked_mul(n.slot_bytes)
+        .ok_or_else(|| format!("slot {slot} offset overflows"))?;
+    let end = offset
+        .checked_add(n.slot_bytes)
+        .ok_or_else(|| format!("slot {slot} end overflows"))?;
+    if end > n.span {
+        return Err(format!(
+            "slot {slot} is outside the mapped slab of {} bytes",
+            n.span
+        ));
+    }
+    Ok(offset)
+}
+
+/// Validate everything that is about to be handed to a copy: key sizes, that
+/// every key has its own scatter list, and that header plus payload fit in one
+/// slot. Nothing here may touch untrusted lengths.
+fn check_transfer(n: &Node, keys: &[Vec<u8>], scatters: &[Scatter]) -> Result<(), String> {
+    if n.slot_bytes == 0 {
+        return Err("node has no slab mapping".to_owned());
+    }
+    if keys.len() != scatters.len() {
+        return Err(format!(
+            "{} keys but {} scatter lists",
+            keys.len(),
+            scatters.len()
+        ));
+    }
+    for (index, key) in keys.iter().enumerate() {
+        check_key(key, index)?;
+        let mut total = HDR;
+        for &(_, len) in &scatters[index] {
+            let len = usize::try_from(len)
+                .map_err(|_| format!("scatter length for key {index} does not fit in memory"))?;
+            total = total
+                .checked_add(len)
+                .ok_or_else(|| format!("scatter lengths for key {index} overflow"))?;
+        }
+        if total > n.slot_bytes {
+            return Err(format!(
+                "key {index} needs {total} bytes but a slot holds {}",
+                n.slot_bytes
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub struct ShmLocalProtocol {
     nodes: Mutex<HashMap<u16, Node>>,
 }
@@ -184,6 +252,7 @@ fn put_node(
     scatters: &[Scatter],
     mut request: impl FnMut(&str, &KvRequest) -> Result<KvResponse, String>,
 ) -> Result<Vec<i32>, String> {
+    check_transfer(n, keys, scatters)?;
     let slots = match request(
         &n.addr,
         &KvRequest::Reserve {
@@ -192,6 +261,17 @@ fn put_node(
     )? {
         KvResponse::Reserved { slots } => slots,
         other => return Err(format!("reserve: {other:?}")),
+    };
+    let offsets = match slots
+        .iter()
+        .map(|&slot| slot_offset(n, slot))
+        .collect::<Result<Vec<_>, String>>()
+    {
+        Ok(offsets) => offsets,
+        Err(error) => {
+            let _ = request(&n.addr, &KvRequest::Release { slots });
+            return Err(error);
+        }
     };
     let transfer = if slots.len() < keys.len() {
         Err(format!(
@@ -202,7 +282,7 @@ fn put_node(
     } else {
         let mut copy_error = None;
         'copy: for (i, key) in keys.iter().enumerate() {
-            let dst = unsafe { n.base.add(slots[i] as usize * n.slot_bytes) };
+            let dst = unsafe { n.base.add(offsets[i]) };
             unsafe { copy_nonoverlapping(key.as_ptr(), dst, HDR) };
             let mut off = HDR;
             for &(addr, len) in &scatters[i] {
@@ -248,6 +328,7 @@ fn get_node(
     scatters: &[Scatter],
     mut request: impl FnMut(&str, &KvRequest) -> Result<KvResponse, String>,
 ) -> Result<Vec<i32>, String> {
+    check_transfer(n, keys, scatters)?;
     let slots = match request(
         &n.addr,
         &KvRequest::Read {
@@ -257,14 +338,28 @@ fn get_node(
         KvResponse::Looked { slots } => slots,
         other => return Err(format!("lookup: {other:?}")),
     };
+    if slots.len() != keys.len() {
+        return Err(format!(
+            "lookup returned {} slots for {} keys",
+            slots.len(),
+            keys.len()
+        ));
+    }
+    // Resolve every slot before queueing any copy: returning an error inside
+    // the copy loop would leave earlier asynchronous copies in flight into
+    // caller-owned buffers that the caller is free to reuse once we return.
+    let offsets = slots
+        .iter()
+        .map(|slot| slot.map(|slot| slot_offset(n, slot)).transpose())
+        .collect::<Result<Vec<Option<usize>>, String>>()?;
     let mut out = vec![0i32; keys.len()];
     let mut copy_error = None;
-    'copy: for (i, slot) in slots.iter().enumerate() {
-        let Some(slot) = slot else {
+    'copy: for (i, offset) in offsets.iter().enumerate() {
+        let Some(offset) = offset else {
             out[i] = -1;
             continue;
         };
-        let src = unsafe { n.base.add(*slot as usize * n.slot_bytes) };
+        let src = unsafe { n.base.add(*offset) };
         if unsafe { slice::from_raw_parts(src, HDR) } != &keys[i][..HDR] {
             out[i] = -1;
             continue;
@@ -289,6 +384,7 @@ fn get_node(
 
 impl Protocol for ShmLocalProtocol {
     fn attach(&self, addr: &str, node_id: u16, slot_bytes: u32) -> Result<usize, String> {
+        let requested = slot_bytes;
         let (name, slot_bytes, slot_count) = match call(addr, &KvRequest::Attach { slot_bytes })? {
             KvResponse::Attached {
                 shm_name,
@@ -297,6 +393,16 @@ impl Protocol for ShmLocalProtocol {
             } => (shm_name, slot_bytes as usize, slot_count as usize),
             other => return Err(format!("attach: {other:?}")),
         };
+        if requested != 0 && slot_bytes != requested as usize {
+            return Err(format!(
+                "attach: requested {requested}-byte slots, server answered {slot_bytes}"
+            ));
+        }
+        if slot_bytes != 0 && slot_bytes < HDR {
+            return Err(format!(
+                "attach: slot size {slot_bytes} is smaller than the {HDR}-byte key header"
+            ));
+        }
         if slot_bytes == 0 {
             self.nodes.lock().unwrap().insert(
                 node_id,
@@ -311,7 +417,9 @@ impl Protocol for ShmLocalProtocol {
             );
             return Ok(slot_count);
         }
-        let span = slot_bytes * slot_count;
+        let span = slot_bytes
+            .checked_mul(slot_count)
+            .ok_or_else(|| format!("attach: {slot_bytes} x {slot_count} slots overflow"))?;
         let base = shm::open_map(&name, span).map_err(|e| format!("map {name}: {e}"))?;
         let cuda = cuda();
         let stream = match cuda {
@@ -410,6 +518,7 @@ mod tests {
     thread_local! {
         static COPY_ERROR: Cell<i32> = const { Cell::new(0) };
         static SYNC_ERROR: Cell<i32> = const { Cell::new(0) };
+        static COPY_CALLS: Cell<u32> = const { Cell::new(0) };
     }
 
     unsafe extern "C" fn mock_copy(
@@ -419,6 +528,7 @@ mod tests {
         _: i32,
         _: *mut c_void,
     ) -> i32 {
+        COPY_CALLS.with(|calls| calls.set(calls.get() + 1));
         let code = COPY_ERROR.with(Cell::get);
         if code == 0 {
             copy_nonoverlapping(src.cast::<u8>(), dst.cast::<u8>(), len);
@@ -468,6 +578,194 @@ mod tests {
 
     fn key() -> Vec<u8> {
         vec![7; HDR]
+    }
+
+    /// Build a mock request handler that answers Reserve/Read and records every
+    /// request, so a test can prove that validation happens *before* the
+    /// unsafe copy rather than after it.
+    #[test]
+    fn a_short_key_is_rejected_before_any_reserve() {
+        let mut storage = vec![0u8; HDR + 4];
+        let n = node(&mut storage);
+        let short = vec![7u8; HDR - 1];
+        let payload = [1u8; 4];
+        let scatters = vec![vec![(payload.as_ptr() as u64, payload.len() as u64)]];
+        let mut requests = 0usize;
+        let error = put_node(&n, &[short], &scatters, |_, _| {
+            requests += 1;
+            Ok(KvResponse::Ok)
+        })
+        .unwrap_err();
+        assert!(error.contains("expected the 54-byte KV key"), "{error}");
+        assert_eq!(requests, 0, "no request may be sent for an invalid key");
+    }
+
+    #[test]
+    fn a_long_key_is_rejected_and_does_not_reach_the_slot() {
+        let mut storage = vec![0u8; HDR + 4];
+        let n = node(&mut storage);
+        let long = vec![7u8; HDR + 1];
+        let payload = [1u8; 4];
+        let scatters = vec![vec![(payload.as_ptr() as u64, payload.len() as u64)]];
+        let error = put_node(&n, &[long], &scatters, |_, _| Ok(KvResponse::Ok)).unwrap_err();
+        assert!(error.contains("expected the 54-byte KV key"), "{error}");
+        assert!(
+            storage[..HDR].iter().all(|b| *b == 0),
+            "slot must be untouched"
+        );
+    }
+
+    #[test]
+    fn a_short_key_is_rejected_on_read() {
+        let mut storage = vec![0u8; HDR + 4];
+        let n = node(&mut storage);
+        let error = get_node(&n, &[vec![7u8; HDR - 1]], &[vec![]], |_, _| {
+            Ok(KvResponse::Looked {
+                slots: vec![Some(0)],
+            })
+        })
+        .unwrap_err();
+        assert!(error.contains("expected the 54-byte KV key"), "{error}");
+    }
+
+    #[test]
+    fn a_payload_that_overflows_its_slot_is_rejected() {
+        let mut storage = vec![0u8; HDR + 4];
+        let n = node(&mut storage);
+        let payload = [0u8; 4];
+        // header + 4 bytes = HDR + 4 == the whole slot; add one more byte.
+        let scatters = vec![vec![
+            (payload.as_ptr() as u64, 4),
+            (payload.as_ptr() as u64, 1),
+        ]];
+        let error = put_node(&n, &[key()], &scatters, |_, _| Ok(KvResponse::Ok)).unwrap_err();
+        assert!(error.contains("a slot holds"), "{error}");
+    }
+
+    #[test]
+    fn a_key_without_its_own_scatter_list_is_rejected() {
+        let mut storage = vec![0u8; HDR + 4];
+        let n = node(&mut storage);
+        let error =
+            put_node(&n, &[key(), key()], &[vec![]], |_, _| Ok(KvResponse::Ok)).unwrap_err();
+        assert!(error.contains("2 keys but 1 scatter lists"), "{error}");
+    }
+
+    #[test]
+    fn a_reserved_slot_outside_the_mapping_is_released_and_rejected() {
+        let mut storage = vec![0u8; HDR + 4];
+        let n = node(&mut storage);
+        let payload = [1u8; 4];
+        let scatters = vec![vec![(payload.as_ptr() as u64, payload.len() as u64)]];
+        let mut released = Vec::new();
+        let error = put_node(&n, &[key()], &scatters, |_, req| {
+            Ok(match req {
+                KvRequest::Reserve { .. } => KvResponse::Reserved { slots: vec![99] },
+                KvRequest::Release { slots } => {
+                    released.push(slots.clone());
+                    KvResponse::Ok
+                }
+                other => panic!("unexpected request: {other:?}"),
+            })
+        })
+        .unwrap_err();
+        assert!(error.contains("outside the mapped slab"), "{error}");
+        assert_eq!(
+            released,
+            vec![vec![99]],
+            "the bad reservation must be returned"
+        );
+    }
+
+    #[test]
+    fn a_looked_up_slot_outside_the_mapping_is_rejected() {
+        let mut storage = vec![0u8; HDR + 4];
+        let n = node(&mut storage);
+        let error = get_node(&n, &[key()], &[vec![]], |_, _| {
+            Ok(KvResponse::Looked {
+                slots: vec![Some(99)],
+            })
+        })
+        .unwrap_err();
+        assert!(error.contains("outside the mapped slab"), "{error}");
+    }
+
+    #[test]
+    fn a_lookup_with_the_wrong_number_of_slots_is_rejected() {
+        let mut storage = vec![0u8; HDR + 4];
+        let n = node(&mut storage);
+        let error = get_node(&n, &[key()], &[vec![]], |_, _| {
+            Ok(KvResponse::Looked {
+                slots: vec![Some(0), Some(0)],
+            })
+        })
+        .unwrap_err();
+        assert!(error.contains("2 slots for 1 keys"), "{error}");
+    }
+
+    /// A batch with one good slot and one bad one must not queue a copy for
+    /// the good slot first: the error returns to the caller, which may reuse
+    /// its buffers while an asynchronous copy is still in flight.
+    #[test]
+    fn a_bad_slot_in_a_batch_is_rejected_before_any_copy_is_queued() {
+        let slot = HDR + 4;
+        let mut storage = vec![0u8; 2 * slot];
+        storage[..HDR].copy_from_slice(&key());
+        let n = Node {
+            base: storage.as_mut_ptr(),
+            slot_bytes: slot,
+            span: storage.len(),
+            addr: "test".into(),
+            stream: std::ptr::dangling_mut::<c_void>(),
+            cuda: Some(&MOCK_CUDA),
+        };
+        COPY_CALLS.with(|calls| calls.set(0));
+        let error = get_node(&n, &[key(), key()], &[vec![], vec![]], |_, _| {
+            Ok(KvResponse::Looked {
+                slots: vec![Some(0), Some(99)],
+            })
+        })
+        .unwrap_err();
+        assert!(error.contains("outside the mapped slab"), "{error}");
+        assert_eq!(
+            COPY_CALLS.with(Cell::get),
+            0,
+            "no copy may be queued before every slot is validated"
+        );
+    }
+
+    #[test]
+    fn a_node_without_a_slab_rejects_slot_access() {
+        let n = Node {
+            base: std::ptr::null_mut(),
+            slot_bytes: 0,
+            span: 0,
+            addr: "test".into(),
+            stream: std::ptr::null_mut(),
+            cuda: None,
+        };
+        let error = get_node(&n, &[key()], &[vec![]], |_, _| {
+            Ok(KvResponse::Looked {
+                slots: vec![Some(0)],
+            })
+        })
+        .unwrap_err();
+        assert!(error.contains("no slab mapping"), "{error}");
+    }
+
+    #[test]
+    fn slot_offsets_do_not_overflow() {
+        let n = Node {
+            base: std::ptr::null_mut(),
+            slot_bytes: 4096,
+            span: 4096,
+            addr: "test".into(),
+            stream: std::ptr::null_mut(),
+            cuda: None,
+        };
+        let error = slot_offset(&n, u32::MAX).unwrap_err();
+        assert!(error.contains("outside the mapped slab"), "{error}");
+        assert_eq!(slot_offset(&n, 0).unwrap(), 0);
     }
 
     #[test]
