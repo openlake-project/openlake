@@ -105,6 +105,23 @@ Changing which fields the namespace includes also changes its version, so
 upgrading starts with a cold external KV cache instead of reusing entries
 from the old namespace.
 
+Hybrid models in the vLLM cache
+-------------------------------
+
+vLLM fills sliding window blocks outside the window, and Mamba ``align``
+positions inside a prefill chunk, with its shared null block. The connector
+does not store chunks whose source is the null block. Earlier versions did,
+so the cache namespace version changed and upgrading from them starts with a
+cold external KV cache.
+
+This does not make Mamba ``align`` models safe. Treat an external KV cache on
+them as not yet safe, for two reasons. With speculative decoding, vLLM moves
+speculative state blocks after each prefill chunk without telling the
+connector, so a prompt prefilled in more than one chunk stores a Mamba state
+under the wrong prefix for every chunk after the first. And when a request
+shares only part of its prefix with the warm local cache, vLLM can start its
+Mamba state from the null block, and the result is stored.
+
 KV Offload Architecture
 =======================
 
