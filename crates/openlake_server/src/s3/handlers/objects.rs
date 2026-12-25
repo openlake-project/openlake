@@ -319,7 +319,7 @@ fn storage_error_to_s3_code(e: &openlake_storage::error::StorageError) -> (Strin
         StorageError::ObjectNotFound { .. } => ("NoSuchKey".into(), e.to_string()),
         StorageError::VersionNotFound { .. } => ("NoSuchVersion".into(), e.to_string()),
         StorageError::BucketNotFound(_) => ("NoSuchBucket".into(), e.to_string()),
-        StorageError::InvalidObjectKey(_) => ("InvalidArgument".into(), e.to_string()),
+        StorageError::InvalidObjectKey(_) => ("InvalidObjectName".into(), e.to_string()),
         StorageError::LockTimeout(_) => ("SlowDown".into(), e.to_string()),
         StorageError::InsufficientOnlineDrives { .. } => {
             ("ServiceUnavailable".into(), e.to_string())
