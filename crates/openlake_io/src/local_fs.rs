@@ -67,6 +67,12 @@ pub const MULTIPART_VOL: &str = ".openlake.multipart";
 /// `LocalFsBackend::new` and never created/deleted via the user API.
 pub const SYSTEM_BUCKET: &str = ".openlake.sys";
 
+/// True if `s` is one normal path component on this platform. Joining it
+/// onto a directory can never leave that directory.
+fn is_plain_component(s: &str) -> bool {
+    Path::new(s).file_name() == Some(s.as_ref()) && !s.contains('\0')
+}
+
 fn is_system_vol(volume: &str) -> bool {
     volume == STAGING_VOL || volume == MULTIPART_VOL || volume == SYSTEM_BUCKET
 }
@@ -256,7 +262,7 @@ impl LocalFsBackend {
         data: bytes::Bytes,
     ) -> IoResult<()> {
         self.require_vol(volume).await?;
-        let p = self.file_path(volume, path);
+        let p = self.file_path(volume, path)?;
         if let Some(parent) = p.parent() {
             compio::fs::create_dir_all(parent)
                 .await
@@ -281,7 +287,7 @@ impl LocalFsBackend {
         dst: &mut [u8],
     ) -> IoResult<usize> {
         self.require_vol(volume).await?;
-        let p = self.file_path(volume, path);
+        let p = self.file_path(volume, path)?;
         let cached = match self.fd_cache.get_or_open(&p, false).await {
             Ok(c) => c,
             Err(e) => return Err(map_open_err(e, volume, path)),
@@ -307,20 +313,32 @@ impl LocalFsBackend {
         Ok(filled)
     }
 
-    fn vol_path(&self, volume: &str) -> PathBuf {
-        self.root.join(volume)
+    fn vol_path(&self, volume: &str) -> IoResult<PathBuf> {
+        if !is_plain_component(volume) {
+            return Err(IoError::InvalidArgument(format!(
+                "invalid volume name: {volume:?}"
+            )));
+        }
+        Ok(self.root.join(volume))
     }
 
-    fn file_path(&self, volume: &str, path: &str) -> PathBuf {
-        let mut p = self.root.join(volume);
+    /// Joins the `/`-separated `path` onto its volume. Empty segments are
+    /// skipped; any other segment must be a plain component.
+    fn file_path(&self, volume: &str, path: &str) -> IoResult<PathBuf> {
+        let mut p = self.vol_path(volume)?;
         for seg in path.split('/').filter(|s| !s.is_empty()) {
+            if !is_plain_component(seg) {
+                return Err(IoError::InvalidArgument(format!(
+                    "invalid path: {volume}/{path:?}"
+                )));
+            }
             p.push(seg);
         }
-        p
+        Ok(p)
     }
 
-    fn meta_path(&self, volume: &str, path: &str) -> PathBuf {
-        self.file_path(volume, path).join(META_FILENAME)
+    fn meta_path(&self, volume: &str, path: &str) -> IoResult<PathBuf> {
+        Ok(self.file_path(volume, path)?.join(META_FILENAME))
     }
 
     async fn require_vol(&self, volume: &str) -> IoResult<()> {
@@ -329,12 +347,12 @@ impl LocalFsBackend {
             // writes (STAGING_VOL) and multipart sessions (MULTIPART_VOL)
             // can land before any user action that would trigger
             // `make_vol`. Idempotent `create_dir_all`.
-            compio::fs::create_dir_all(self.vol_path(volume))
+            compio::fs::create_dir_all(self.vol_path(volume)?)
                 .await
                 .map_err(IoError::Io)?;
             return Ok(());
         }
-        match compio::fs::metadata(self.vol_path(volume)).await {
+        match compio::fs::metadata(self.vol_path(volume)?).await {
             Ok(m) if m.is_dir() => Ok(()),
             Ok(_) => Err(IoError::VolumeNotFound(volume.to_owned())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -353,7 +371,7 @@ impl LocalFsBackend {
 
     async fn delete_object_scoped(&self, volume: &str, path: &str) -> IoResult<()> {
         self.require_vol(volume).await?;
-        let object_dir = self.file_path(volume, path);
+        let object_dir = self.file_path(volume, path)?;
         let meta = object_dir.join(META_FILENAME);
         let raw = match compio::fs::read(&meta).await {
             Ok(b) => bytes::Bytes::from(b),
@@ -367,7 +385,7 @@ impl LocalFsBackend {
         };
         if let Ok(records) = xl_meta::decode_all(raw) {
             for rec in &records {
-                if !rec.data_dir.is_empty() {
+                if is_plain_component(&rec.data_dir) {
                     let _ = self.move_to_trash(&object_dir.join(&rec.data_dir)).await;
                 }
             }
@@ -375,7 +393,7 @@ impl LocalFsBackend {
         compio::fs::remove_file(&meta).await.map_err(IoError::Io)?;
         let _ = compio::fs::remove_file(&object_dir.join(META_BACKUP_FILENAME)).await;
 
-        let vol_root = self.vol_path(volume);
+        let vol_root = self.vol_path(volume)?;
         let mut cur = object_dir;
         while cur.starts_with(&vol_root) && cur != vol_root {
             if compio::fs::remove_dir(&cur).await.is_err() {
@@ -633,10 +651,7 @@ impl StorageBackend for LocalFsBackend {
     }
 
     async fn make_vol(&self, volume: &str) -> IoResult<()> {
-        if volume.is_empty() || volume.contains('/') || volume.contains('\0') {
-            return Err(IoError::InvalidArgument(format!("volume {volume:?}")));
-        }
-        match compio::fs::create_dir(self.vol_path(volume)).await {
+        match compio::fs::create_dir(self.vol_path(volume)?).await {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 Err(IoError::VolumeExists(volume.into()))
@@ -671,7 +686,7 @@ impl StorageBackend for LocalFsBackend {
     }
 
     async fn stat_vol(&self, volume: &str) -> IoResult<VolInfo> {
-        match compio::fs::metadata(self.vol_path(volume)).await {
+        match compio::fs::metadata(self.vol_path(volume)?).await {
             Ok(m) if m.is_dir() => {}
             _ => return Err(IoError::VolumeNotFound(volume.into())),
         }
@@ -681,7 +696,7 @@ impl StorageBackend for LocalFsBackend {
     }
 
     async fn delete_vol(&self, volume: &str, force_delete: bool) -> IoResult<()> {
-        let p = self.vol_path(volume);
+        let p = self.vol_path(volume)?;
         let result = if force_delete {
             match self.move_to_trash(&p).await {
                 Ok(()) => Ok(()),
@@ -708,7 +723,7 @@ impl StorageBackend for LocalFsBackend {
     async fn list_dir(&self, volume: &str, dir_path: &str, count: usize) -> IoResult<Vec<String>> {
         self.require_vol(volume).await?;
         // todo: @arnav this is dangerous we should probably reconsider/use spawn blocking
-        let rd = match std::fs::read_dir(self.file_path(volume, dir_path)) {
+        let rd = match std::fs::read_dir(self.file_path(volume, dir_path)?) {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(IoError::Io(e)),
@@ -747,7 +762,7 @@ impl StorageBackend for LocalFsBackend {
             opts.custom_flags(libc::O_DIRECT);
         }
         let file = opts
-            .open(self.file_path(volume, path))
+            .open(self.file_path(volume, path)?)
             .await
             .map_err(|e| map_open_err(e, volume, path))?;
         Ok(Box::new(LocalFileStream {
@@ -768,7 +783,7 @@ impl StorageBackend for LocalFsBackend {
         size: u64,
     ) -> IoResult<Box<dyn ByteSink>> {
         self.require_vol(volume).await?;
-        let p = self.file_path(volume, path);
+        let p = self.file_path(volume, path)?;
         if let Some(parent) = p.parent() {
             compio::fs::create_dir_all(parent)
                 .await
@@ -799,8 +814,8 @@ impl StorageBackend for LocalFsBackend {
     ) -> IoResult<()> {
         self.require_vol(src_volume).await?;
         self.require_vol(dst_volume).await?;
-        let src = self.file_path(src_volume, src_path);
-        let dst = self.file_path(dst_volume, dst_path);
+        let src = self.file_path(src_volume, src_path)?;
+        let dst = self.file_path(dst_volume, dst_path)?;
         if let Some(parent) = dst.parent() {
             compio::fs::create_dir_all(parent)
                 .await
@@ -819,7 +834,7 @@ impl StorageBackend for LocalFsBackend {
 
     async fn check_file(&self, volume: &str, path: &str) -> IoResult<()> {
         self.require_vol(volume).await?;
-        match compio::fs::metadata(self.file_path(volume, path)).await {
+        match compio::fs::metadata(self.file_path(volume, path)?).await {
             Ok(_) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(IoError::FileNotFound {
                 volume: volume.into(),
@@ -831,7 +846,7 @@ impl StorageBackend for LocalFsBackend {
 
     async fn delete(&self, volume: &str, path: &str, recursive: bool) -> IoResult<()> {
         self.require_vol(volume).await?;
-        let p = self.file_path(volume, path);
+        let p = self.file_path(volume, path)?;
         let meta = match compio::fs::metadata(&p).await {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -876,7 +891,7 @@ impl StorageBackend for LocalFsBackend {
         fi: &FileInfo,
     ) -> IoResult<()> {
         self.require_vol(volume).await?;
-        let dir = self.file_path(volume, path);
+        let dir = self.file_path(volume, path)?;
         compio::fs::create_dir_all(&dir)
             .await
             .map_err(IoError::Io)?;
@@ -898,7 +913,7 @@ impl StorageBackend for LocalFsBackend {
         read_data: bool,
     ) -> IoResult<FileInfo> {
         self.require_vol(volume).await?;
-        let bytes = match compio::fs::read(self.meta_path(volume, path)).await {
+        let bytes = match compio::fs::read(self.meta_path(volume, path)?).await {
             Ok(b) => bytes::Bytes::from(b),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Err(IoError::FileNotFound {
@@ -995,7 +1010,7 @@ impl StorageBackend for LocalFsBackend {
             return self.delete_object_scoped(volume, path).await;
         }
 
-        let object_dir = self.file_path(volume, path);
+        let object_dir = self.file_path(volume, path)?;
         let bkp_path = object_dir.join(META_BACKUP_FILENAME);
         let live_meta = object_dir.join(META_FILENAME);
 
@@ -1016,7 +1031,7 @@ impl StorageBackend for LocalFsBackend {
         // Step 2 (cleanup): the new (rolled-back) xl.meta points at
         // the prior data_dir, leaving `fi.data_dir` orphan. Best-
         // effort move-to-trash; failure here only leaks disk space.
-        if !fi.data_dir.is_empty() {
+        if is_plain_component(&fi.data_dir) {
             let new_data_dir = object_dir.join(&fi.data_dir);
             let _ = self.move_to_trash(&new_data_dir).await;
         }
@@ -1060,9 +1075,15 @@ impl StorageBackend for LocalFsBackend {
                 "rename_data: src_volume must be a system volume (got {src_volume})"
             )));
         }
+        if !fi.data_dir.is_empty() && !is_plain_component(&fi.data_dir) {
+            return Err(IoError::InvalidArgument(format!(
+                "invalid data dir: {:?}",
+                fi.data_dir
+            )));
+        }
         self.require_vol(dst_volume).await?;
 
-        let dst_meta_path = self.meta_path(dst_volume, dst_path);
+        let dst_meta_path = self.meta_path(dst_volume, dst_path)?;
 
         let (pre_xl_meta_raw, existing_versions): (Option<bytes::Bytes>, Vec<DecodedRecord>) =
             match compio::fs::read(&dst_meta_path).await {
@@ -1107,7 +1128,7 @@ impl StorageBackend for LocalFsBackend {
         merged.sort_by(|a, b| b.mod_time_ms.cmp(&a.mod_time_ms));
 
         let encoded = xl_meta::encode_versions(&merged)?;
-        let staged_object_dir = self.file_path(src_volume, src_path);
+        let staged_object_dir = self.file_path(src_volume, src_path)?;
         compio::fs::create_dir_all(&staged_object_dir)
             .await
             .map_err(IoError::Io)?;
@@ -1136,7 +1157,7 @@ impl StorageBackend for LocalFsBackend {
                 .map(|m| m.is_dir())
                 .unwrap_or(false);
         if has_data_dir {
-            let dst_object_dir = self.file_path(dst_volume, dst_path);
+            let dst_object_dir = self.file_path(dst_volume, dst_path)?;
             compio::fs::create_dir_all(&dst_object_dir)
                 .await
                 .map_err(IoError::Io)?;
@@ -1148,7 +1169,7 @@ impl StorageBackend for LocalFsBackend {
 
         if prior_same_vid_existed {
             if let Some(raw) = pre_xl_meta_raw.as_ref() {
-                let dst_object_dir = self.file_path(dst_volume, dst_path);
+                let dst_object_dir = self.file_path(dst_volume, dst_path)?;
                 compio::fs::create_dir_all(&dst_object_dir)
                     .await
                     .map_err(IoError::Io)?;
@@ -1167,7 +1188,7 @@ impl StorageBackend for LocalFsBackend {
         }
 
         // Atomic rename
-        let dst_object_dir = self.file_path(dst_volume, dst_path);
+        let dst_object_dir = self.file_path(dst_volume, dst_path)?;
         compio::fs::create_dir_all(&dst_object_dir)
             .await
             .map_err(IoError::Io)?;
@@ -1203,7 +1224,7 @@ impl StorageBackend for LocalFsBackend {
 
     async fn write_file(&self, volume: &str, path: &str, bytes: Vec<u8>) -> IoResult<()> {
         self.require_vol(volume).await?;
-        let final_path = self.file_path(volume, path);
+        let final_path = self.file_path(volume, path)?;
         if let Some(parent) = final_path.parent() {
             compio::fs::create_dir_all(parent)
                 .await
@@ -1214,7 +1235,7 @@ impl StorageBackend for LocalFsBackend {
 
     async fn read_file(&self, volume: &str, path: &str) -> IoResult<Option<Vec<u8>>> {
         self.require_vol(volume).await?;
-        let final_path = self.file_path(volume, path);
+        let final_path = self.file_path(volume, path)?;
         match compio::fs::read(&final_path).await {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -1224,7 +1245,7 @@ impl StorageBackend for LocalFsBackend {
 
     async fn make_dir_all(&self, volume: &str, path: &str) -> IoResult<()> {
         self.require_vol(volume).await?;
-        let dir = self.file_path(volume, path);
+        let dir = self.file_path(volume, path)?;
         compio::fs::create_dir_all(&dir).await.map_err(IoError::Io)
     }
 
@@ -1316,7 +1337,7 @@ fn walk_dir_local_inner<'a>(
             }
 
             let (descend, child_skip_internal) =
-                match compio::fs::read(backend.meta_path(volume, &child)).await {
+                match compio::fs::read(backend.meta_path(volume, &child)?).await {
                     Ok(bytes) => {
                         let records = match xl_meta::decode_all(bytes::Bytes::from(bytes)) {
                             Ok(records) => records,
@@ -1346,7 +1367,7 @@ fn walk_dir_local_inner<'a>(
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
                         recursive
-                            && std::fs::symlink_metadata(backend.file_path(volume, &child))
+                            && std::fs::symlink_metadata(backend.file_path(volume, &child)?)
                                 .is_ok_and(|meta| meta.file_type().is_dir()),
                         None,
                     ),
@@ -1429,6 +1450,44 @@ mod tests {
         let n = read_full(s.as_mut(), &mut buf[..]).await.unwrap();
         buf.truncate(n);
         buf
+    }
+
+    #[test]
+    fn path_helpers_refuse_components_that_leave_the_root() {
+        let dir = tempdir().unwrap();
+        let be = LocalFsBackend::new(dir.path()).unwrap();
+        for vol in ["", ".", "..", "/etc", "a/b", "a\0b"] {
+            assert!(be.vol_path(vol).is_err(), "volume {vol:?}");
+        }
+        for path in ["..", "../x", "a/../../b", "./x", "a/./b", "a\0b"] {
+            assert!(be.file_path("b", path).is_err(), "path {path:?}");
+        }
+        let normal = be.file_path("b", "/a..b//.hidden/").unwrap();
+        assert_eq!(normal, be.root.join("b/a..b/.hidden"));
+    }
+
+    #[compio::test]
+    async fn data_dirs_that_are_not_one_component_are_never_joined() {
+        let dir = tempdir().unwrap();
+        let be = LocalFsBackend::new(dir.path()).unwrap();
+        be.make_vol("b").await.unwrap();
+        be.write_file("b", "keep", vec![0]).await.unwrap();
+        let mut fi = fi_inline("b", "obj", b"x");
+        fi.data_dir = "../keep".into();
+
+        let opts = RenameOptions::default();
+        let r = be.rename_data(STAGING_VOL, "tmp", &fi, "b", "obj", &opts);
+        assert!(matches!(r.await, Err(IoError::InvalidArgument(_))));
+
+        let backup = format!("obj/{META_BACKUP_FILENAME}");
+        be.write_file("b", &backup, vec![0]).await.unwrap();
+        let undo = DeleteOptions {
+            undo_write: true,
+            ..Default::default()
+        };
+        let r = be.delete_version("b", "obj", &fi, false, &undo);
+        r.await.unwrap();
+        assert!(be.read_file("b", "keep").await.unwrap().is_some());
     }
 
     #[compio::test]
