@@ -30,6 +30,16 @@ app.kubernetes.io/name: {{ include "openlake.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
+{{- define "openlake.rpcSecretEnv" -}}
+{{- with (.Values.rpcAuth).existingSecret -}}
+- name: OPENLAKE_RPC_SECRET
+  valueFrom:
+    secretKeyRef:
+      name: {{ . | quote }}
+      key: rpcSecret
+{{- end -}}
+{{- end -}}
+
 {{- define "openlake.vllmSmokeTest.fullname" -}}
 {{- printf "%s-vllm-smoke" (include "openlake.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}

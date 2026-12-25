@@ -93,6 +93,9 @@ spec:
 
               echo "vLLM accepted the generated OpenLake connector configuration and became healthy"
           env:
+            {{- with include "openlake.rpcSecretEnv" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
             - name: MODEL_ID
               value: {{ .Values.vllmSmokeTest.model | quote }}
             - name: VLLM_PORT

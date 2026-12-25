@@ -1,3 +1,8 @@
+{{- if or (not (.Values.rpcAuth).existingSecret) (.Values.rpcAuth).permissive }}
+WARNING: rpcAuth.existingSecret is not set, or rpcAuth.permissive is on. Any host
+that can reach the RPC port on a node IP can read and change the data.
+
+{{ end }}
 {{- if .Values.kv.enabled }}
 OpenLake KV was configured for {{ len .Values.kv.targets }} target node(s).
 
