@@ -43,12 +43,13 @@ use bytes::Bytes;
 use compio::runtime::JoinHandle;
 use futures::SinkExt;
 use futures_util::{Stream, StreamExt};
+use http::header::AUTHORIZATION;
 use http::HeaderName;
 use rustls::ClientConfig;
 
 use crate::backend::{LockPeer, StorageBackend};
 use crate::error::{IoError, IoResult};
-use crate::rpc::{self, DiskIdx, Request, Response};
+use crate::rpc::{self, DiskIdx, Request, Response, RpcSecret};
 use crate::stream::{ByteSink, ByteStream};
 use crate::types::{
     DeleteOptions, DiskInfo, FileInfo, FormatJson, RenameDataResp, RenameOptions,
@@ -128,9 +129,14 @@ impl PeerClient {
     /// Build a peer client for `addr` configured with the cluster's
     /// rustls `ClientConfig` (ALPN list = `[b"h2"]`, root CA pinned).
     /// The client is lazy: no socket is opened until the first
-    /// request.
-    pub fn new(addr: SocketAddr, tls: Option<Arc<ClientConfig>>) -> Self {
-        let builder = cyper::Client::builder();
+    /// request. `secret` is sent with every request.
+    pub fn new(
+        addr: SocketAddr,
+        tls: Option<Arc<ClientConfig>>,
+        secret: Option<RpcSecret>,
+    ) -> Self {
+        let headers = secret.map(|s| (AUTHORIZATION, s.header().clone()));
+        let builder = cyper::Client::builder().default_headers(headers.into_iter().collect());
         let (client, scheme) = match tls {
             Some(cfg) => (builder.use_rustls(cfg).build(), "https"),
             None => (builder.http2_prior_knowledge().build(), "http"),

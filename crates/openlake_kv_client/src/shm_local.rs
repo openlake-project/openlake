@@ -10,7 +10,7 @@ use std::time::Duration;
 use openlake_io::kv::{KvRequest, KvResponse};
 use openlake_io::{rpc, shm};
 
-use crate::transport::{Protocol, Scatter, Waiter};
+use crate::transport::{auth_header, Protocol, Scatter, Waiter};
 
 const HDR: usize = 54;
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -222,8 +222,9 @@ fn post(addr: &str, body: &[u8]) -> Result<Vec<u8>, String> {
     let head = format!(
         "POST /v1/kv HTTP/1.1\r\nhost: {addr}\r\n\
          content-type: application/octet-stream\r\n\
-         content-length: {}\r\nconnection: close\r\n\r\n",
-        body.len()
+         content-length: {}\r\nconnection: close\r\n{}\r\n",
+        body.len(),
+        auth_header()?
     );
     sock.write_all(head.as_bytes())
         .and_then(|()| sock.write_all(body))
@@ -519,6 +520,22 @@ mod tests {
         static COPY_ERROR: Cell<i32> = const { Cell::new(0) };
         static SYNC_ERROR: Cell<i32> = const { Cell::new(0) };
         static COPY_CALLS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn requests_carry_the_configured_secret() {
+        std::env::set_var("OPENLAKE_RPC_SECRET", "cluster-secret-0123");
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap().to_string();
+        let client = std::thread::spawn(move || post(&addr, b""));
+        let (mut sock, _) = server.accept().unwrap();
+        let mut head = vec![0; 4096];
+        let n = sock.read(&mut head).unwrap();
+        sock.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        drop(sock);
+        client.join().unwrap().unwrap();
+        let head = String::from_utf8_lossy(&head[..n]);
+        assert!(head.contains("\r\nauthorization: Bearer cluster-secret-0123\r\n"));
     }
 
     unsafe extern "C" fn mock_copy(

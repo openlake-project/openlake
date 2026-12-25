@@ -43,6 +43,7 @@ pub async fn run_tcp(
         acceptor,
         endpoints,
         Some(engine),
+        cfg.required_rpc_secret(),
     )
     .await
 }
@@ -114,6 +115,7 @@ pub async fn run_ucx(
         acceptor,
         endpoints,
         Some(engine),
+        cfg.required_rpc_secret(),
     )
     .await
 }
@@ -225,9 +227,18 @@ pub async fn run(
         let acceptor = tls.rpc_acceptor().map(Rc::new);
         let endpoints = endpoint_registry.clone();
         let kv = kv.clone();
+        let secret = cfg.required_rpc_secret();
         compio::runtime::spawn(async move {
-            if let Err(e) =
-                rpc_server::serve(rpc_listener, disks, locks, acceptor, endpoints, Some(kv)).await
+            if let Err(e) = rpc_server::serve(
+                rpc_listener,
+                disks,
+                locks,
+                acceptor,
+                endpoints,
+                Some(kv),
+                secret,
+            )
+            .await
             {
                 tracing::error!("kv node: rpc serve error: {e:#}");
             }

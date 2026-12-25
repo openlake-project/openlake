@@ -21,9 +21,10 @@
 //! dispatches with one `match` and no separate routing table — see
 //! `openlake_server::rpc_server::dispatch`.
 
+use http::HeaderValue;
 use serde::{Deserialize, Serialize};
 
-use crate::error::IoError;
+use crate::error::{IoError, IoResult};
 use crate::types::{DiskInfo, FileInfo, FormatJson, RenameDataResp, VolInfo};
 
 /// Wire-level disk index. Identifies which physical disk on the
@@ -372,6 +373,48 @@ impl From<WireError> for IoError {
     }
 }
 
+const MIN_SECRET_LEN: usize = 16;
+
+/// Secret shared by every node and KV client of a cluster, held as the
+/// `authorization` header value that carries it. The value is marked
+/// sensitive, so `Debug` does not print it.
+#[derive(Clone, Debug)]
+pub struct RpcSecret(HeaderValue);
+
+impl RpcSecret {
+    pub fn new(secret: &str) -> IoResult<Self> {
+        let secret = secret.trim_end();
+        if secret.len() < MIN_SECRET_LEN || !secret.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(IoError::InvalidArgument(format!(
+                "the RPC secret must be at least {MIN_SECRET_LEN} printable ASCII characters without spaces"
+            )));
+        }
+        let mut value = HeaderValue::try_from(format!("Bearer {secret}"))
+            .map_err(|e| IoError::Encode(e.to_string()))?;
+        value.set_sensitive(true);
+        Ok(Self(value))
+    }
+
+    /// Reads `OPENLAKE_RPC_SECRET`, or the file named by
+    /// `OPENLAKE_RPC_SECRET_FILE`. `None` if neither is set.
+    pub fn from_env() -> IoResult<Option<Self>> {
+        if let Some(secret) = std::env::var_os("OPENLAKE_RPC_SECRET") {
+            return Self::new(&secret.to_string_lossy()).map(Some);
+        }
+        let Some(path) = std::env::var_os("OPENLAKE_RPC_SECRET_FILE") else {
+            return Ok(None);
+        };
+        let secret = std::fs::read_to_string(&path).map_err(|e| {
+            IoError::InvalidArgument(format!("OPENLAKE_RPC_SECRET_FILE {path:?}: {e}"))
+        })?;
+        Self::new(&secret).map(Some)
+    }
+
+    pub fn header(&self) -> &HeaderValue {
+        &self.0
+    }
+}
+
 pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, IoError> {
     bincode::serde::encode_to_vec(value, bincode::config::standard())
         .map_err(|e| IoError::Encode(e.to_string()))
@@ -386,6 +429,21 @@ pub fn decode<T: for<'a> Deserialize<'a>>(body: &[u8]) -> Result<T, IoError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rpc_secret_is_validated_and_never_printed() {
+        for bad in [
+            "",
+            "too-short",
+            "sixteen or more chars",
+            "0123456789abcd\u{e9}",
+        ] {
+            assert!(RpcSecret::new(bad).is_err(), "{bad:?}");
+        }
+        let secret = RpcSecret::new("0123456789abcdef\n").unwrap();
+        assert_eq!(secret.header(), "Bearer 0123456789abcdef");
+        assert!(!format!("{secret:?}").contains("0123456789abcdef"));
+    }
 
     #[test]
     fn ucx_dry_attach_wire_round_trip() {

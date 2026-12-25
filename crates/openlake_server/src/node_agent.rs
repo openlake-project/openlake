@@ -16,6 +16,7 @@ use futures_util::StreamExt;
 use send_wrapper::SendWrapper;
 use serde::Serialize;
 
+use openlake_io::rpc::RpcSecret;
 use openlake_io::{PeerClient, RemoteBackend};
 use openlake_storage::kv_engine::{KvEngineMetrics, KvEngineStats};
 
@@ -300,8 +301,9 @@ async fn discover_dct_peer_once(
     node_id: u16,
     rpc_addr: SocketAddr,
     rpc_connector: Option<Arc<rustls::ClientConfig>>,
+    rpc_secret: Option<RpcSecret>,
 ) -> PeerDiscoverySnapshot {
-    let peer = Rc::new(PeerClient::new(rpc_addr, rpc_connector));
+    let peer = Rc::new(PeerClient::new(rpc_addr, rpc_connector, rpc_secret));
     let backend = RemoteBackend::new(peer, 0);
     let mut last = pending_peer(node_id, rpc_addr);
 
@@ -344,10 +346,11 @@ async fn discover_ucx_peer_once(
     node_id: u16,
     rpc_addr: SocketAddr,
     rpc_connector: Option<Arc<rustls::ClientConfig>>,
+    rpc_secret: Option<RpcSecret>,
     source_node_id: u16,
     worker_address: Vec<u8>,
 ) -> PeerDiscoverySnapshot {
-    let peer = Rc::new(PeerClient::new(rpc_addr, rpc_connector));
+    let peer = Rc::new(PeerClient::new(rpc_addr, rpc_connector, rpc_secret));
     let backend = RemoteBackend::new(peer, 0);
     let mut last = pending_peer(node_id, rpc_addr);
     last.is_connected = Some(false);
@@ -425,6 +428,7 @@ async fn record_peer_discoveries<F>(
 async fn discover_dct_peers_once(
     targets: Vec<(u16, SocketAddr)>,
     rpc_connector: Option<Arc<rustls::ClientConfig>>,
+    rpc_secret: Option<RpcSecret>,
     snapshots: Arc<Mutex<Vec<PeerDiscoverySnapshot>>>,
 ) {
     let pending = futures_util::stream::FuturesUnordered::new();
@@ -433,6 +437,7 @@ async fn discover_dct_peers_once(
             node_id,
             rpc_addr,
             rpc_connector.clone(),
+            rpc_secret.clone(),
         ));
     }
     record_peer_discoveries(pending, snapshots).await;
@@ -441,6 +446,7 @@ async fn discover_dct_peers_once(
 async fn discover_ucx_peers_once(
     targets: Vec<(u16, SocketAddr)>,
     rpc_connector: Option<Arc<rustls::ClientConfig>>,
+    rpc_secret: Option<RpcSecret>,
     snapshots: Arc<Mutex<Vec<PeerDiscoverySnapshot>>>,
     source_node_id: u16,
     worker_address: Vec<u8>,
@@ -451,6 +457,7 @@ async fn discover_ucx_peers_once(
             node_id,
             rpc_addr,
             rpc_connector.clone(),
+            rpc_secret.clone(),
             source_node_id,
             worker_address.clone(),
         ));
@@ -547,6 +554,7 @@ async fn serve(
             compio::runtime::spawn(discover_dct_peers_once(
                 configured_peers,
                 tls.rpc_connector(),
+                cfg.rpc_secret.clone(),
                 state.peers.clone(),
             ))
             .detach();
@@ -557,6 +565,7 @@ async fn serve(
             compio::runtime::spawn(discover_ucx_peers_once(
                 configured_peers,
                 tls.rpc_connector(),
+                cfg.rpc_secret.clone(),
                 state.peers.clone(),
                 cfg.self_id,
                 worker_address,
