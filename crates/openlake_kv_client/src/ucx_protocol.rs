@@ -16,7 +16,7 @@ use openlake_io::kv_wire::{CommitEntry, Envelope, RdmaRequest, RdmaResponse, ENV
 use openlake_io::rpc::{self, Request, Response, UcxEndpointReply, UCX_PROTOCOL_VERSION};
 use openlake_io::ucx::{UcxEndpoint, UcxMemory, UcxRequest, UcxRkey, UcxWorker};
 
-use crate::transport::{Protocol, Scatter, Waiter};
+use crate::transport::{auth_header, Protocol, Scatter, Waiter};
 
 const KEY_BYTES: usize = 54;
 // The first attach may synchronously register a very large host slab with UCX.
@@ -749,8 +749,9 @@ fn post(addr: &str, path: &str, body: &[u8]) -> Result<Vec<u8>, String> {
     let header = format!(
         "POST {path} HTTP/1.1\r\nhost: {addr}\r\n\
          content-type: application/octet-stream\r\n\
-         content-length: {}\r\nconnection: close\r\n\r\n",
-        body.len()
+         content-length: {}\r\nconnection: close\r\n{}\r\n",
+        body.len(),
+        auth_header()?
     );
     socket
         .write_all(header.as_bytes())

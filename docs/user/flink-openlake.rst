@@ -73,7 +73,7 @@ Step 4: Run OpenLake
 
    docker run -d --privileged --name openlaked \
      --network flink-openlake-net \
-     -p 9000:9000 -p 9100:9100 \
+     -p 9000:9000 \
      openlaked:latest
 
 .. note::

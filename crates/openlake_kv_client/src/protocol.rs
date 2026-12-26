@@ -25,7 +25,7 @@ const VERB_TIMEOUT: Duration = Duration::from_secs(10);
 const RPC_PATH: &str = "/v1/rpc";
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
 
-use crate::transport::{Protocol, Scatter, Waiter};
+use crate::transport::{auth_header, Protocol, Scatter, Waiter};
 
 enum Cmd {
     Attach {
@@ -829,8 +829,9 @@ fn post(addr: &str, body: &[u8]) -> Result<Vec<u8>, String> {
     let head = format!(
         "POST {RPC_PATH} HTTP/1.1\r\nhost: {addr}\r\n\
          content-type: application/octet-stream\r\n\
-         content-length: {}\r\nconnection: close\r\n\r\n",
-        body.len()
+         content-length: {}\r\nconnection: close\r\n{}\r\n",
+        body.len(),
+        auth_header()?
     );
     sock.write_all(head.as_bytes())
         .and_then(|()| sock.write_all(body))

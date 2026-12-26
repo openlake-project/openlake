@@ -267,6 +267,28 @@ same memory type used in production, put known KV blocks, read them into a
 cleared destination, synchronize the GPU when applicable, and compare the
 retrieved bytes.
 
+## Authenticate the RPC port
+
+Both workloads use the host network, so the RPC port is open on every node IP.
+Create a Secret with an `rpcSecret` key and set `rpcAuth.existingSecret` in your
+values file to its name:
+
+```bash
+kubectl create namespace openlake  # skip if it exists
+kubectl --namespace openlake create secret generic openlake-rpc \
+  --from-literal=rpcSecret="$(openssl rand -hex 32)"
+helm upgrade --install openlake charts/openlake --namespace openlake \
+  -f my-values.yaml
+```
+
+The chart passes it to the OpenLake pods and the smoke-test Job. Set
+`OPENLAKE_RPC_SECRET` from the same Secret on vLLM pods you manage. Images that
+predate this setting ignore it, so check that the port answers 401 as shown in
+[Cluster Operations](../../docs/cluster_operations.rst). For a running release
+follow the steps described there, with `rpcAuth.permissive` for storage nodes. After
+each change run `kubectl --namespace openlake rollout restart statefulset`, and
+check that every node answers S3 requests again before the next step.
+
 ## Updates and failure modes
 
 - `helm upgrade` regenerates the ConfigMap and rolls KV pods when any KV value

@@ -46,6 +46,9 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["/bin/sh", "/etc/openlake/entrypoint.sh"]
           env:
+            {{- with include "openlake.rpcSecretEnv" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
             - name: OPENLAKE_ACCESS_KEY
               valueFrom:
                 secretKeyRef:

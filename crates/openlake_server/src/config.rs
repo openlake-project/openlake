@@ -60,6 +60,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use openlake_io::rpc::RpcSecret;
 use openlake_storage::NodeAddr;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -135,6 +136,14 @@ pub struct Config {
     /// connect).
     #[serde(default)]
     pub rpc_tls: Option<TlsConfig>,
+    /// Secret sent to peers and required from every caller of the RPC
+    /// listener. Read from the environment at startup, never from this file.
+    #[serde(skip)]
+    pub rpc_secret: Option<RpcSecret>,
+    /// Send `rpc_secret` but accept callers without it, so the secret can
+    /// be introduced or changed one node at a time.
+    #[serde(default)]
+    pub rpc_auth_permissive: bool,
     /// Optional pool tuning. Defaults to enabled / 4 GiB / 8192-per-
     /// bucket — sane for production. Operators rarely set this.
     #[serde(default)]
@@ -354,6 +363,13 @@ where
 }
 
 impl Config {
+    /// The secret an RPC caller must present, if callers are checked.
+    pub fn required_rpc_secret(&self) -> Option<RpcSecret> {
+        self.rpc_secret
+            .clone()
+            .filter(|_| !self.rpc_auth_permissive)
+    }
+
     #[allow(clippy::collapsible_if)]
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {
         let cfg: Config = toml::from_str(text)?;
@@ -641,6 +657,18 @@ mod kv_slab_tests {
             bytes,
             (total_system_ram_bytes().unwrap() as f64 * 0.5) as u64 / GIB * GIB
         );
+    }
+
+    #[test]
+    fn rpc_secret_is_never_serialized_and_permissive_mode_skips_the_check() {
+        let mut cfg = Config::from_toml(include_str!("../configs/kv_local.toml")).unwrap();
+        assert!(cfg.required_rpc_secret().is_none());
+        cfg.rpc_secret = Some(RpcSecret::new("cluster-secret-0123").unwrap());
+        assert!(cfg.required_rpc_secret().is_some());
+        let shown = serde_json::to_string(&cfg).unwrap() + &format!("{cfg:?}");
+        assert!(!shown.contains("cluster-secret"));
+        cfg.rpc_auth_permissive = true;
+        assert!(cfg.required_rpc_secret().is_none());
     }
 
     #[test]

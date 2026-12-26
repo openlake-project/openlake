@@ -34,6 +34,7 @@ data:
     data_dirs            = []
     set_drive_count      = 1
     default_parity_count = 1
+    rpc_auth_permissive  = {{ default false (.Values.rpcAuth).permissive }}
 
     # These fields are required by the shared server schema but are unused in
     # KV mode because the S3 listener is not started.

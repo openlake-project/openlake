@@ -75,6 +75,51 @@ configured node and reports whether the node is currently reachable.
 
 This adds a status column indicating whether each node is reachable.
 
+Securing the RPC Port
+=====================
+
+``rpc_addr`` (9100 in the storage samples, 9091 in the Helm chart, 9400 for KV
+nodes) carries disk, lock and KV cache operations between trusted processes.
+Set the same secret on every node and every KV client, including vLLM workers:
+
+.. code-block:: bash
+
+   mkdir -p /etc/openlake && (umask 077; openssl rand -hex 32 > /etc/openlake/rpc-secret)
+   export OPENLAKE_RPC_SECRET_FILE=/etc/openlake/rpc-secret
+
+The user OpenLake runs as must be able to read the file. ``OPENLAKE_RPC_SECRET``
+takes the value itself and wins if both are set. A node without a secret still
+starts, but logs a warning when ``rpc_addr`` is not a loopback address. With the
+check on, this prints ``401`` (use ``https`` and ``--cacert`` with ``rpc_tls``):
+
+.. code-block:: bash
+
+   curl -s -o /dev/null -w '%{http_code}' -X POST http://NODE:9100/v1/rpc
+
+Keep the port private even with a secret. Without ``rpc_tls`` the secret and
+the data cross the network in clear text, so anyone who can observe the traffic
+can reuse the secret. KV clients do not support ``rpc_tls``. The secret does
+not cover the RDMA and UCX transports, including the control operations they
+carry, or the telemetry port (``rpc_addr`` port plus one). Keep them private too.
+
+To turn the check on in a running storage cluster, restart one node at a time and
+wait until it answers S3 requests before the next one:
+
+#. Give each node the secret and ``rpc_auth_permissive = true``, above the first
+   ``[table]`` in the config file. Nodes now send the secret but do not check it.
+#. Remove ``rpc_auth_permissive``.
+
+To change the secret, set ``rpc_auth_permissive = true`` on every node first,
+then follow the same steps with the new value.
+
+KV nodes lose their cache and their clients when they restart, so permissive
+mode does not help there. Set the secret on the nodes and the clients, restart
+the nodes, then restart every client, including vLLM.
+
+Object keys with a ``.`` or ``..`` segment are refused. Before upgrading, copy such
+objects to other names and delete the originals. Address them by the key they were
+written with, because a listing can omit them or show a name that does not work.
+
 Troubleshooting
 ===============
 

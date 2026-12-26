@@ -105,6 +105,10 @@ Changing which fields the namespace includes also changes its version, so
 upgrading starts with a cold external KV cache instead of reusing entries
 from the old namespace.
 
+Clients of a KV node that requires a secret need the same
+``OPENLAKE_RPC_SECRET`` in their environment. See "Securing the RPC Port" in
+:doc:`../cluster_operations`.
+
 KV Offload Architecture
 =======================
 

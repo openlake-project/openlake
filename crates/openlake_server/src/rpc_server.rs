@@ -33,12 +33,14 @@
 
 use std::net::SocketAddr;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::State;
+use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{post, put};
 use axum::Router;
@@ -51,11 +53,12 @@ use futures::stream;
 use http_body_util::BodyExt;
 use send_wrapper::SendWrapper;
 
-use openlake_io::rpc::{self, DiskIdx, Request, Response as RpcResponse};
+use openlake_io::rpc::{self, DiskIdx, Request, Response as RpcResponse, RpcSecret};
 use openlake_io::stream::{ByteSink, ByteStream};
 use openlake_io::tuning::TCP_BUFFER_BYTES;
 use openlake_io::{IoError, IoResult, StorageBackend};
 
+use crate::auth::constant_time_eq;
 use crate::lock_server::LockServer;
 use crate::s3::listener::TlsTcpListener;
 use openlake_io::kv::{KvRequest, KvResponse};
@@ -177,14 +180,18 @@ pub async fn serve(
     tls: Option<Rc<TlsAcceptor>>,
     endpoints: Arc<std::sync::Mutex<openlake_io::rpc::RdmaEndpointsReply>>,
     kv: Option<Rc<KvEngine>>,
+    secret: Option<RpcSecret>,
 ) -> anyhow::Result<()> {
     let state = RpcAppState::new(disks.iter().cloned().collect(), locks, endpoints, kv);
-    let app: Router = Router::new()
+    let mut app: Router = Router::new()
         .route("/v1/rpc", post(handle_unary))
         .route("/v1/kv", post(handle_kv))
         .route("/v1/rpc/stream-write", put(handle_stream_write))
         .route("/v1/rpc/stream-read", post(handle_stream_read))
         .with_state(state);
+    if let Some(secret) = secret {
+        app = app.layer(middleware::from_fn_with_state(secret, require_secret));
+    }
 
     match tls {
         // Single-node deployments may run plaintext (config
@@ -213,6 +220,33 @@ pub async fn serve(
 // -----------------------------------------------------------------------------
 // Routing handlers.
 // -----------------------------------------------------------------------------
+
+/// Refuses callers that do not present the cluster secret, before any of
+/// the request body is read.
+async fn require_secret(
+    State(secret): State<RpcSecret>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    match request.headers().get(AUTHORIZATION) {
+        Some(given) if constant_time_eq(given.as_bytes(), secret.header().as_bytes()) => {
+            next.run(request).await
+        }
+        _ => {
+            // At most one line per 10 seconds, so callers cannot flood the log.
+            static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+            let mut last = LAST.lock().unwrap();
+            if last.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+                *last = Some(Instant::now());
+                tracing::warn!("refused an RPC caller: secret missing or wrong");
+            }
+            error_response(
+                StatusCode::UNAUTHORIZED,
+                IoError::InvalidArgument("RPC secret missing or wrong".into()),
+            )
+        }
+    }
+}
 
 /// `POST /v1/rpc` — unary RPCs.
 ///

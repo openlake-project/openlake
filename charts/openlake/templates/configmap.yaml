@@ -19,6 +19,7 @@ data:
     default_parity_count = {{ .Values.cluster.defaultParityCount }}
     region               = "{{ .Values.cluster.region }}"
     transport            = {{ if eq .Values.mode "rdma" }}"rdma"{{ else }}"h2"{{ end }}
+    rpc_auth_permissive  = {{ default false (.Values.rpcAuth).permissive }}
 
     [[credentials]]
     access_key = "__ACCESS_KEY__"

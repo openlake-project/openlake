@@ -21,6 +21,7 @@ use anyhow::Context;
 use clap::Parser;
 
 use compio::tls::TlsAcceptor;
+use openlake_io::rpc::RpcSecret;
 use openlake_io::{LocalFsBackend, LockPeer, PeerClient, RemoteBackend, StorageBackend};
 use openlake_storage::{bootstrap_format, ClusterConfig, DiskAddr, DsyncClient, Engine};
 use rustls::ClientConfig;
@@ -67,6 +68,16 @@ fn main() -> anyhow::Result<()> {
             "OPENLAKE_SELF_ID override: StatefulSet self_id={ord} \
              picked over config-provided value {toml_self_id}; \
              align the TOML or drop the env var to remove ambiguity"
+        );
+    }
+
+    cfg.rpc_secret = RpcSecret::from_env().context("loading the RPC secret")?;
+    if cfg.required_rpc_secret().is_none() && !cfg.rpc_addr.ip().is_loopback() {
+        tracing::warn!(
+            rpc_addr = %cfg.rpc_addr,
+            "RPC callers are NOT authenticated: any host that can reach rpc_addr can read, \
+             change and delete data. Set OPENLAKE_RPC_SECRET on every node and KV client, and \
+             turn rpc_auth_permissive off"
         );
     }
 
@@ -332,7 +343,11 @@ async fn run_storage_runtime(
             }
             lock_peer_by_node.insert(n.id, local_lock_peer.clone());
         } else {
-            let peer = Rc::new(PeerClient::new(n.rpc_addr, rpc_connector.clone()));
+            let peer = Rc::new(PeerClient::new(
+                n.rpc_addr,
+                rpc_connector.clone(),
+                cfg.rpc_secret.clone(),
+            ));
             let lock_rb = Rc::new(RemoteBackend::new(peer.clone(), 0));
             lock_peer_by_node.insert(n.id, lock_rb as Rc<dyn LockPeer>);
             peer_clients.insert(n.id, peer);
@@ -388,6 +403,7 @@ async fn run_storage_runtime(
     let rpc_locks = lock_server.clone();
     let rpc_acceptor_t = rpc_acceptor.clone();
     let rpc_endpoints = endpoint_registry.clone();
+    let rpc_secret = cfg.required_rpc_secret();
     let rpc_task = compio::runtime::spawn(async move {
         if let Err(e) = rpc_server::serve(
             rpc_listener,
@@ -396,6 +412,7 @@ async fn run_storage_runtime(
             rpc_acceptor_t,
             rpc_endpoints,
             None,
+            rpc_secret,
         )
         .await
         {

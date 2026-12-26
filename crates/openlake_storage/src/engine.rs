@@ -106,6 +106,23 @@ pub struct Engine {
     inline_threshold: usize,
 }
 
+/// Refuses keys the drives cannot store under the bucket. The backends
+/// refuse them too; checking here gives clients a 400 instead of a 500.
+fn validate_object_key(key: &str) -> StorageResult<()> {
+    if key.contains('\0') || key.split('/').any(|s| s == "." || s == "..") {
+        return Err(StorageError::InvalidObjectKey(key.to_owned()));
+    }
+    Ok(())
+}
+
+/// A bucket whose name is not one directory name cannot exist.
+fn check_bucket_can_exist(bucket: &str) -> StorageResult<()> {
+    if bucket.contains(['/', '\0']) || matches!(bucket, "" | "." | "..") {
+        return Err(StorageError::BucketNotFound(bucket.to_owned()));
+    }
+    Ok(())
+}
+
 impl Engine {
     pub fn new(
         cluster: ClusterConfig,
@@ -163,6 +180,8 @@ impl Engine {
     }
 
     fn set_backends(&self, bucket: &str, key: &str) -> StorageResult<Vec<Rc<dyn StorageBackend>>> {
+        check_bucket_can_exist(bucket)?;
+        validate_object_key(key)?;
         self.cluster
             .disks_for(bucket, key)
             .into_iter()
@@ -249,6 +268,7 @@ impl Engine {
     }
 
     pub(crate) async fn get_bucket_meta(&self, bucket: &str) -> StorageResult<BucketMeta> {
+        check_bucket_can_exist(bucket)?;
         let (info, mut stream) = self.get(SYSTEM_BUCKET, &Self::bkt_meta_key(bucket)).await?;
         let mut buf = Vec::with_capacity(info.size as usize);
         loop {
@@ -1404,11 +1424,15 @@ impl Engine {
         bucket: &str,
         keys: &[String],
     ) -> StorageResult<Vec<StorageResult<()>>> {
+        check_bucket_can_exist(bucket)?;
         if keys.is_empty() {
             return Ok(Vec::new());
         }
         let mut by_set: HashMap<usize, Vec<(usize, String)>> = HashMap::new();
         for (idx, k) in keys.iter().enumerate() {
+            if validate_object_key(k).is_err() {
+                continue;
+            }
             let s = self.cluster.set_index_for(bucket, k);
             by_set.entry(s).or_default().push((idx, k.clone()));
         }
@@ -1435,7 +1459,7 @@ impl Engine {
         let set_results = join_all(set_futs).await;
 
         let quorum = self.cluster.write_quorum();
-        let mut out: Vec<StorageResult<()>> = (0..keys.len()).map(|_| Ok(())).collect();
+        let mut out: Vec<StorageResult<()>> = keys.iter().map(|k| validate_object_key(k)).collect();
         for (idx_keys, per_drive_results) in set_results {
             let n_keys = idx_keys.len();
             let mut ok_counts = vec![0usize; n_keys];
@@ -1484,6 +1508,7 @@ impl Engine {
         start_after: Option<&str>,
         max_keys: usize,
     ) -> StorageResult<Vec<ObjectInfo>> {
+        check_bucket_can_exist(bucket)?;
         let num_sets = self.cluster.num_sets();
         if num_sets == 0 {
             return Ok(Vec::new());
@@ -3159,6 +3184,39 @@ mod tests {
         let size = bytes.len() as u64;
         let mut src = VecByteStream::new(bytes);
         e.put(bucket, key, size, &mut src, ct, None).await.unwrap()
+    }
+
+    #[compio::test]
+    async fn keys_with_dot_segments_are_refused_as_invalid_names() {
+        let (dirs, e) = eng(4, 4).await;
+        let invalid =
+            |e: Option<StorageError>| matches!(e, Some(StorageError::InvalidObjectKey(_)));
+        for key in ["..", "../x", "a/../../x", "a/./b", "a\0b"] {
+            let mut src = VecByteStream::new(b"x".to_vec());
+            let put = e.put("buk", key, 1, &mut src, None, None).await;
+            assert!(invalid(put.err()), "{key:?}");
+            assert!(invalid(e.get("buk", key).await.err()), "{key:?}");
+            assert!(invalid(e.delete("buk", key).await.err()), "{key:?}");
+            let upload = e.create_multipart_upload("buk", key, None).await;
+            assert!(invalid(upload.err()), "{key:?}");
+        }
+        for d in &dirs {
+            assert!(!d.path().join("x").exists());
+        }
+        for bucket in ["..", "a/b"] {
+            let r = e.list(bucket, "", None, 0).await;
+            assert!(matches!(r, Err(StorageError::BucketNotFound(_))));
+            let r = e.get(bucket, "x").await.map(|_| ());
+            assert!(matches!(r, Err(StorageError::BucketNotFound(_))));
+        }
+
+        // DeleteObjects reports the bad key and still deletes the good one.
+        put_bytes(&e, "buk", "a..b/.c/d.", b"ok".to_vec(), None).await;
+        let keys = ["a/../../x".to_string(), "a..b/.c/d.".to_string()];
+        let mut out = e.delete_objects("buk", &keys).await.unwrap();
+        assert!(out.pop().unwrap().is_ok());
+        assert!(invalid(out.pop().unwrap().err()));
+        assert!(e.stat("buk", "a..b/.c/d.").await.is_err());
     }
 
     /// Test helper: drain a GET into a Vec.

@@ -40,6 +40,14 @@ rdma:
     trafficClass: 0
     serviceLevel: 0
 
+# Caller authentication on the RPC port, for storage and KV nodes. Without a
+# Secret, any host that can reach the port can read and change data.
+rpcAuth:
+  # Name of an existing Secret whose `rpcSecret` key holds the cluster secret.
+  existingSecret: ""
+  # Send the secret but accept callers without it. Only for a rolling change.
+  permissive: false
+
 resources: {}
 
 s3Service:

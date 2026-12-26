@@ -50,10 +50,18 @@ pub async fn bootstrap_format(
     let total = local.len() + peers.len();
     let quorum = (total / 2) + 1;
     let deadline = Instant::now() + timeout;
+    let mut last_error = None;
 
     loop {
         let local_fmts = read_all(local).await;
         let peer_fmts = read_all(peers).await;
+        // Log a failing peer once, not on every poll.
+        let error = peer_fmts.iter().find_map(|r| r.as_ref().err());
+        let error = error.map(|e| e.to_string());
+        if error.is_some() && error != last_error {
+            tracing::warn!(error, "bootstrap: a peer did not return its format.json");
+        }
+        last_error = error;
         let formatted = local_fmts
             .iter()
             .chain(peer_fmts.iter())

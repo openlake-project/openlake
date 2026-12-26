@@ -130,6 +130,8 @@ assert_contains "${storage_render}" "kind: Secret"
 assert_contains "${storage_render}" "volumeClaimTemplates:"
 assert_contains "${storage_render}" "openlake.dev/workload: storage"
 assert_not_contains "${storage_render}" "-kv-config"
+assert_not_contains "${storage_render}" "OPENLAKE_RPC_SECRET"
+assert_contains "${storage_render}" "rpc_auth_permissive  = false"
 
 h2_values="${chart_dir}/examples/kv-h2-values.yaml"
 h2_render="${test_tmp}/kv-h2.yaml"
@@ -196,6 +198,15 @@ assert_contains "${smoke_render}" '"openlake_device": "local"'
 assert_contains "${smoke_render}" 'value: nobind'
 validate_connector "${smoke_render}" local "10.0.0.11:9400"
 validate_smoke_script "${smoke_render}"
+
+for values in "${chart_dir}/values.yaml" "${smoke_values}"; do
+  secret_render="${test_tmp}/rpc-secret.yaml"
+  "${helm_bin}" template openlake "${chart_dir}" --values "${values}" \
+    --set rpcAuth.existingSecret=openlake-rpc >"${secret_render}"
+  containers=$(grep -c "^      containers:" "${secret_render}")
+  [ "$(grep -c "key: rpcSecret" "${secret_render}")" -eq "${containers}" ] ||
+    fail "every workload in ${values} must receive the RPC secret"
+done
 
 expect_render_failure \
   "minItems: got 0, want 1" \

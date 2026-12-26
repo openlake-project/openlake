@@ -651,7 +651,7 @@ pub fn verify_chunk(
 }
 
 /// Constant-time byte comparison; avoids timing oracles in signature checks.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
